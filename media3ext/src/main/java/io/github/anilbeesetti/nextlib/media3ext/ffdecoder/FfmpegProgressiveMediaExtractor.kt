@@ -1,7 +1,6 @@
 package io.github.anilbeesetti.nextlib.media3ext.ffdecoder
 
 import android.net.Uri
-import androidx.annotation.Keep
 import androidx.media3.common.C
 import androidx.media3.common.DataReader
 import androidx.media3.common.Format
@@ -31,7 +30,6 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InterruptedIOException
 
-@Keep
 @UnstableApi
 internal class FfmpegProgressiveMediaExtractor(
     private val source: ReopeningDataSource,
