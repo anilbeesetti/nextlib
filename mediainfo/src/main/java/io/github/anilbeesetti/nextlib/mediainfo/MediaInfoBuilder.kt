@@ -67,14 +67,12 @@ class MediaInfoBuilder {
      */
 
     /* Used from JNI */
-    @Keep
     @SuppressWarnings("UnusedPrivateMember")
     private fun onError() {
         this.hasError = true
     }
 
     /* Used from JNI */
-    @Keep
     @SuppressWarnings("UnusedPrivateMember")
     private fun onMediaInfoFound(
         fileFormatName: String,
@@ -85,7 +83,6 @@ class MediaInfoBuilder {
     }
 
     /* Used from JNI */
-    @Keep
     @SuppressWarnings("UnusedPrivateMember")
     private fun onVideoStreamFound(
         index: Int,
@@ -120,7 +117,6 @@ class MediaInfoBuilder {
     }
 
     /* Used from JNI */
-    @Keep
     @SuppressWarnings("UnusedPrivateMember")
     private fun onAudioStreamFound(
         index: Int,
@@ -151,7 +147,6 @@ class MediaInfoBuilder {
     }
 
     /* Used from JNI */
-    @Keep
     @SuppressWarnings("UnusedPrivateMember")
     private fun onSubtitleStreamFound(
         index: Int,
@@ -172,7 +167,6 @@ class MediaInfoBuilder {
     }
 
     /* Used from JNI */
-    @Keep
     @SuppressWarnings("UnusedPrivateMember")
     private fun onChapterFound(
         index: Int,
