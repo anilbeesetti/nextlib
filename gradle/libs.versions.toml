@@ -1,8 +1,8 @@
 [versions]
-androidCompileSdk = "36"
+androidCompileSdk = "37"
 agp = "9.5.3"
 kotlin = "2.4.21"
-androidxMedia3 = "1.11.1"
+androidxMedia3 = "1.12.0-rc01"
 junit = "4.13.2"
 checkerQual = "4.4.0"
 googleErrorProne = "2.51.0"
