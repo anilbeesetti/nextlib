@@ -11,6 +11,7 @@ extern "C" {
 #include <libavutil/avutil.h>
 #include <libavutil/display.h>
 #include <libavutil/dovi_meta.h>
+#include <libavutil/hdr_dynamic_metadata.h>
 #include <libavutil/intreadwrite.h>
 #include <libavutil/mastering_display_metadata.h>
 }
@@ -189,6 +190,11 @@ bool canExtractHdr10(const AVCodecParameters *params, const AVPacketSideData *do
     if (params->color_primaries != AVCOL_PRI_BT2020 || params->color_trc != AVCOL_TRC_SMPTE2084) {
         return false;
     }
+    if (params->codec_id == AV_CODEC_ID_VP9) {
+        return !dolbyVision && params->profile == AV_PROFILE_VP9_2 &&
+            params->format == AV_PIX_FMT_YUV420P10LE && params->color_range == AVCOL_RANGE_MPEG &&
+            params->color_space == AVCOL_SPC_BT2020_NCL;
+    }
     if (params->codec_id == AV_CODEC_ID_AV1) {
         if (params->profile != AV_PROFILE_AV1_MAIN || params->format != AV_PIX_FMT_YUV420P10LE ||
             params->color_range != AVCOL_RANGE_MPEG || params->color_space != AVCOL_SPC_BT2020_NCL) {
@@ -278,6 +284,26 @@ jbyteArray hdrStaticInfo(JNIEnv *env, const AVCodecParameters *params) {
     return data;
 }
 
+jbyteArray hdr10PlusInfo(JNIEnv *env, const AVPacket *packet) {
+    size_t sideSize = 0;
+    const auto *side = av_packet_get_side_data(packet, AV_PKT_DATA_DYNAMIC_HDR10_PLUS, &sideSize);
+    if (!side || sideSize < sizeof(AVDynamicHDRPlus)) return nullptr;
+
+    // FFmpeg serializes from application_version onward. MediaCodec needs the full T.35 payload.
+    constexpr uint8_t header[] = {0xb5, 0x00, 0x3c, 0x00, 0x01, 0x04};
+    uint8_t buffer[sizeof(header) + AV_HDR_PLUS_MAX_PAYLOAD_SIZE];
+    std::memcpy(buffer, header, sizeof(header));
+    uint8_t *payload = buffer + sizeof(header);
+    size_t size = AV_HDR_PLUS_MAX_PAYLOAD_SIZE;
+    if (av_dynamic_hdr_plus_to_t35(reinterpret_cast<const AVDynamicHDRPlus *>(side),
+                                 &payload, &size) < 0) return nullptr;
+
+    const auto length = static_cast<jsize>(sizeof(header) + size);
+    jbyteArray data = env->NewByteArray(length);
+    if (data) env->SetByteArrayRegion(data, 0, length, reinterpret_cast<const jbyte *>(buffer));
+    return data;
+}
+
 int seekMpegTsVideo(Demuxer *d, int streamIndex, int64_t timeUs) {
     AVRational timeBase = d->format->streams[streamIndex]->time_base;
     int64_t timestamp = av_rescale_q(av_sat_add64(timeUs, d->startUs), AV_TIME_BASE_Q, timeBase);
@@ -335,7 +361,7 @@ Java_io_github_anilbeesetti_nextlib_media3ext_ffdecoder_FfmpegProgressiveMediaEx
     jclass cls = env->GetObjectClass(owner);
     d->readInput = env->GetMethodID(cls, "readInput", "([BI)I");
     d->seekInput = env->GetMethodID(cls, "seekInput", "(J)J");
-    d->sample = env->GetMethodID(cls, "onSample", "(IJJI[B)V");
+    d->sample = env->GetMethodID(cls, "onSample", "(IJJI[B[B)V");
     jmethodID track = env->GetMethodID(cls, "onTrack", "(ILjava/lang/String;IIIIIIII[BLjava/lang/String;)V");
     jmethodID videoFormat = env->GetMethodID(cls, "onVideoFormat", "(IIFIIIII[B)V");
     jmethodID ended = env->GetMethodID(cls, "onTracksEnded", "(JZ)V");
@@ -431,7 +457,7 @@ Java_io_github_anilbeesetti_nextlib_media3ext_ffdecoder_FfmpegProgressiveMediaEx
             int rotation = std::isfinite(degrees) ? (static_cast<int>(std::round(degrees)) % 360 + 360) % 360 : 0;
             float ratio = p->sample_aspect_ratio.num > 0 && p->sample_aspect_ratio.den > 0
                 ? static_cast<float>(av_q2d(p->sample_aspect_ratio)) : 0;
-            // In-band HDR metadata also remains in the video access units.
+            // Preserve static HDR signaling from the container even when samples carry metadata.
             jbyteArray hdr = hdr10 ? hdrStaticInfo(env, p) : nullptr;
             if (!env->ExceptionCheck()) {
                 env->CallVoidMethod(owner, videoFormat, static_cast<jint>(i), rotation, ratio,
@@ -487,8 +513,14 @@ Java_io_github_anilbeesetti_nextlib_media3ext_ffdecoder_FfmpegProgressiveMediaEx
     if (!bytes) return false;
     env->SetByteArrayRegion(bytes, 0, p->size, reinterpret_cast<jbyte *>(p->data));
     int64_t durationUs = av_rescale_q(p->duration, stream->time_base, AV_TIME_BASE_Q);
-    env->CallVoidMethod(d->owner, d->sample, p->stream_index, static_cast<jlong>(av_sat_sub64(timeUs, d->startUs)), static_cast<jlong>(durationUs),
-                       (p->flags & AV_PKT_FLAG_KEY) ? 1 : 0, bytes);
+    // VP9 carries HDR10+ in WebM block additions. HEVC and AV1 carry it in the bitstream.
+    jbyteArray hdr10Plus = !env->ExceptionCheck() && stream->codecpar->codec_id == AV_CODEC_ID_VP9
+        ? hdr10PlusInfo(env, p) : nullptr;
+    if (!env->ExceptionCheck()) {
+        env->CallVoidMethod(d->owner, d->sample, p->stream_index, static_cast<jlong>(av_sat_sub64(timeUs, d->startUs)), static_cast<jlong>(durationUs),
+                           (p->flags & AV_PKT_FLAG_KEY) ? 1 : 0, bytes, hdr10Plus);
+    }
+    if (hdr10Plus) env->DeleteLocalRef(hdr10Plus);
     env->DeleteLocalRef(bytes);
     return !env->ExceptionCheck();
 }

@@ -244,6 +244,62 @@ class FfmpegProgressiveMediaExtractorTest {
         }
     }
 
+    @Test
+    fun emitsVp9Hdr10PlusAsSupplementalDataForItsOriginalPacket() {
+        lateinit var video: Format
+        val parts = mutableListOf<Pair<Int, ByteArray>>()
+        val sizes = mutableListOf<Int>()
+        val sampleFlags = mutableListOf<Int>()
+        val track = object : TrackOutput by DiscardingTrackOutput() {
+            override fun format(format: Format) { video = format }
+
+            override fun sampleData(data: ParsableByteArray, length: Int) {
+                sampleData(data, length, TrackOutput.SAMPLE_DATA_PART_MAIN)
+            }
+
+            override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
+                val bytes = ByteArray(length)
+                data.readBytes(bytes, 0, length)
+                parts += sampleDataPart to bytes
+            }
+
+            override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) {
+                sampleFlags += flags
+                sizes += size
+            }
+        }
+        readFixture("vp9-hdr10-plus.webm", C.TRACK_TYPE_VIDEO, track) { extractor ->
+            assertEquals(MimeTypes.VIDEO_VP9, video.sampleMimeType)
+            val color = checkNotNull(video.colorInfo)
+            assertEquals(C.COLOR_SPACE_BT2020, color.colorSpace)
+            assertEquals(C.COLOR_RANGE_LIMITED, color.colorRange)
+            assertEquals(C.COLOR_TRANSFER_ST2084, color.colorTransfer)
+            assertEquals(25, color.hdrStaticInfo?.size)
+            assertEquals(Extractor.RESULT_CONTINUE, extractor.read(PositionHolder()))
+            assertEquals(C.BUFFER_FLAG_KEY_FRAME or C.BUFFER_FLAG_HAS_SUPPLEMENTAL_DATA, sampleFlags.single())
+            assertEquals(
+                listOf(
+                    TrackOutput.SAMPLE_DATA_PART_SUPPLEMENTAL,
+                    TrackOutput.SAMPLE_DATA_PART_MAIN,
+                    TrackOutput.SAMPLE_DATA_PART_SUPPLEMENTAL,
+                ),
+                parts.map { it.first },
+            )
+            val (length, videoSample, metadata) = parts.map { it.second }
+            assertEquals(videoSample.size, ByteBuffer.wrap(length).int)
+            assertEquals(length.size + videoSample.size + metadata.size, sizes.single())
+            assertArrayEquals(byteArrayOf(0xb5.toByte(), 0, 0x3c, 0, 1, 4, 1), metadata.copyOfRange(0, 7))
+            assertTrue(metadata.size > 7)
+
+            parts.clear()
+            assertEquals(Extractor.RESULT_CONTINUE, extractor.read(PositionHolder()))
+            assertEquals(0, sampleFlags.last() and C.BUFFER_FLAG_HAS_SUPPLEMENTAL_DATA)
+            val (part, bytes) = parts.single()
+            assertEquals(TrackOutput.SAMPLE_DATA_PART_MAIN, part)
+            assertEquals(bytes.size, sizes.last())
+        }
+    }
+
     private fun checkDolbyVisionHdr10BaseLayer(name: String) {
         lateinit var video: Format
         val track = object : TrackOutput by DiscardingTrackOutput() {

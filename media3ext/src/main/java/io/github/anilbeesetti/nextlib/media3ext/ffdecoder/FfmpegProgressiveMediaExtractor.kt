@@ -246,7 +246,7 @@ internal class FfmpegProgressiveMediaExtractor(
         else String.format(Locale.ROOT, "%02d:%02d:%02d,%03d", ms / 3_600_000, ms / 60_000 % 60, ms / 1_000 % 60, ms % 1_000)
     }
 
-    private fun onSample(index: Int, timeUs: Long, durationUs: Long, flags: Int, bytes: ByteArray) {
+    private fun onSample(index: Int, timeUs: Long, durationUs: Long, flags: Int, bytes: ByteArray, hdr10Plus: ByteArray?) {
         adtsReaders[index]?.let { adts ->
             adts.packetStarted(timeUs, 0)
             adts.consume(ParsableByteArray(bytes))
@@ -258,8 +258,23 @@ internal class FfmpegProgressiveMediaExtractor(
             MimeTypes.APPLICATION_SUBRIP -> "1\n00:00:00,000 --> ${subtitleTime(durationUs, false)}\n${bytes.toString(Charsets.UTF_8)}\n".toByteArray()
             else -> nalLengths[index]?.let { annexB(bytes, it) } ?: bytes
         }
-        track.sampleData(ParsableByteArray(data), data.size)
-        track.sampleMetadata(timeUs, flags, data.size, 0, null)
+        if (hdr10Plus == null) {
+            track.sampleData(ParsableByteArray(data), data.size)
+            track.sampleMetadata(timeUs, flags, data.size, 0, null)
+        } else {
+            // Media3 samples with supplemental data start with a big-endian main-data size.
+            val size = java.nio.ByteBuffer.allocate(Int.SIZE_BYTES).putInt(data.size).array()
+            track.sampleData(ParsableByteArray(size), size.size, TrackOutput.SAMPLE_DATA_PART_SUPPLEMENTAL)
+            track.sampleData(ParsableByteArray(data), data.size)
+            track.sampleData(ParsableByteArray(hdr10Plus), hdr10Plus.size, TrackOutput.SAMPLE_DATA_PART_SUPPLEMENTAL)
+            track.sampleMetadata(
+                timeUs,
+                flags or C.BUFFER_FLAG_HAS_SUPPLEMENTAL_DATA,
+                size.size + data.size + hdr10Plus.size,
+                0,
+                null,
+            )
+        }
     }
 
     private external fun nativeOpen(): Long
