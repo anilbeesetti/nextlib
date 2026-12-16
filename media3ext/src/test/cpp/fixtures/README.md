@@ -53,6 +53,13 @@ To regenerate it, replace the unique hex sequence `6476634341ed9801000e3560`
 in `dolby-vision-profile7.mkv` with `6476634341ed980100103510`.
 It tests signaling of the HDR10-compatible base layer.
 
+`dolby-vision-profile10.mkv` contains 12 synthetic 10-bit AV1 `testsrc2`
+frames at 96×64 and 24 fps. The AV1 sequence header specifies limited-range
+BT.2020, PQ, and the BT.2020 non-constant luminance matrix. The Matroska track
+carries a `dvvC` configuration for Dolby Vision Profile 10, level 1, and
+compatibility ID 1. The file contains the HDR10 base layer only. The test also
+sets the compatibility ID to 0 to check that an incompatible base layer is rejected.
+
 `dolby-vision-profile4.ts` contains 12 synthetic Main 10 HEVC frames at
 96×64 and 24000/1001 fps without VUI color description. Its PMT carries the
 legacy Dolby Vision profile 4, level 6 descriptor `b00401000837`.

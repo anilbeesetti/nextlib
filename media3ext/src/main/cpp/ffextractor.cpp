@@ -186,10 +186,22 @@ const AVPacketSideData *sideData(const AVCodecParameters *params, AVPacketSideDa
 }
 
 bool canExtractHdr10(const AVCodecParameters *params, const AVPacketSideData *dolbyVision) {
-    if (params->codec_id != AV_CODEC_ID_HEVC || params->color_primaries != AVCOL_PRI_BT2020 ||
-        params->color_trc != AVCOL_TRC_SMPTE2084) {
+    if (params->color_primaries != AVCOL_PRI_BT2020 || params->color_trc != AVCOL_TRC_SMPTE2084) {
         return false;
     }
+    if (params->codec_id == AV_CODEC_ID_AV1) {
+        if (params->profile != AV_PROFILE_AV1_MAIN || params->format != AV_PIX_FMT_YUV420P10LE ||
+            params->color_range != AVCOL_RANGE_MPEG || params->color_space != AVCOL_SPC_BT2020_NCL) {
+            return false;
+        }
+        if (!dolbyVision) return true;
+        if (dolbyVision->size < sizeof(AVDOVIDecoderConfigurationRecord)) return false;
+        const auto *config = reinterpret_cast<const AVDOVIDecoderConfigurationRecord *>(dolbyVision->data);
+        // Profile 10 carries AV1. Compatibility ID 1 identifies its HDR10 base layer.
+        return config->dv_profile == 10 && config->dv_bl_signal_compatibility_id == 1 &&
+            config->bl_present_flag && !config->el_present_flag;
+    }
+    if (params->codec_id != AV_CODEC_ID_HEVC) return false;
     if (!dolbyVision) {
         return params->profile == AV_PROFILE_HEVC_MAIN_10 &&
             (params->color_range == AVCOL_RANGE_MPEG || params->color_range == AVCOL_RANGE_JPEG);
@@ -419,7 +431,7 @@ Java_io_github_anilbeesetti_nextlib_media3ext_ffdecoder_FfmpegProgressiveMediaEx
             int rotation = std::isfinite(degrees) ? (static_cast<int>(std::round(degrees)) % 360 + 360) % 360 : 0;
             float ratio = p->sample_aspect_ratio.num > 0 && p->sample_aspect_ratio.den > 0
                 ? static_cast<float>(av_q2d(p->sample_aspect_ratio)) : 0;
-            // In-band HDR metadata also remains in the HEVC access units.
+            // In-band HDR metadata also remains in the video access units.
             jbyteArray hdr = hdr10 ? hdrStaticInfo(env, p) : nullptr;
             if (!env->ExceptionCheck()) {
                 env->CallVoidMethod(owner, videoFormat, static_cast<jint>(i), rotation, ratio,

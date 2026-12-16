@@ -20,6 +20,7 @@ import java.nio.ByteOrder
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -212,6 +213,35 @@ class FfmpegProgressiveMediaExtractorTest {
     @Test
     fun exposesDolbyVisionProfile81BaseLayerWithHdr10Metadata() {
         checkDolbyVisionHdr10BaseLayer("dolby-vision-profile81.mkv")
+    }
+
+    @Test
+    fun exposesDolbyVisionProfile10AsHdr10Av1OnlyWithCompatibleBaseLayer() {
+        val name = "dolby-vision-profile10.mkv"
+        lateinit var video: Format
+        val track = object : TrackOutput by DiscardingTrackOutput() {
+            override fun format(format: Format) { video = format }
+        }
+        readFixture(name, C.TRACK_TYPE_VIDEO, track) { extractor ->
+            assertEquals(MimeTypes.VIDEO_AV1, video.sampleMimeType)
+            assertTrue(video.initializationData.isNotEmpty())
+            val color = checkNotNull(video.colorInfo)
+            assertEquals(C.COLOR_SPACE_BT2020, color.colorSpace)
+            assertEquals(C.COLOR_TRANSFER_ST2084, color.colorTransfer)
+            assertEquals(C.COLOR_RANGE_LIMITED, color.colorRange)
+            assertEquals(Extractor.RESULT_CONTINUE, extractor.read(PositionHolder()))
+        }
+
+        val assets = InstrumentationRegistry.getInstrumentation().context.assets
+        val unsupported = assets.open(name).use { it.readBytes() }
+        val config = byteArrayOf(0x64, 0x76, 0x76, 0x43, 0x41, 0xed.toByte(), 0x98.toByte(), 1, 0, 0x14, 0x0d)
+        val offset = (0..unsupported.size - config.size - 1).single { start ->
+            config.indices.all { unsupported[start + it] == config[it] }
+        }
+        unsupported[offset + config.size] = 0
+        assertThrows(java.io.IOException::class.java) {
+            readMedia(name, unsupported, C.TRACK_TYPE_VIDEO, track) {}
+        }
     }
 
     private fun checkDolbyVisionHdr10BaseLayer(name: String) {
