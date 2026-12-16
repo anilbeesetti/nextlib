@@ -22,6 +22,8 @@ import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.text.SubtitleTranscodingExtractorOutput
 import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
+import androidx.media3.extractor.ts.AdtsReader
+import androidx.media3.extractor.ts.TsPayloadReader.TrackIdGenerator
 import androidx.media3.common.Metadata
 import androidx.media3.container.OpusUtil
 import androidx.media3.extractor.metadata.id3.BinaryFrame
@@ -41,6 +43,7 @@ internal class FfmpegProgressiveMediaExtractor(
     private val formats = mutableMapOf<Int, Format>()
     private val nalLengths = mutableMapOf<Int, Int>()
     private val mimes = mutableMapOf<Int, String>()
+    private val adtsReaders = mutableMapOf<Int, AdtsReader>()
     private val fonts = mutableListOf<ByteArray>()
     private var handle = 0L
     private var started = false
@@ -73,6 +76,7 @@ internal class FfmpegProgressiveMediaExtractor(
         return try {
             pendingSeekUs?.let {
                 output.resetSubtitleParsers()
+                adtsReaders.values.forEach(AdtsReader::seek)
                 nativeSeek(handle, it)
                 pendingSeekUs = null
             }
@@ -90,6 +94,7 @@ internal class FfmpegProgressiveMediaExtractor(
     override fun release() {
         if (handle != 0L) { nativeRelease(handle); handle = 0L }
         tracks.clear(); formats.clear(); fonts.clear(); mimes.clear(); nalLengths.clear()
+        adtsReaders.clear()
         started = false
         pendingSeekUs = null
     }
@@ -105,6 +110,10 @@ internal class FfmpegProgressiveMediaExtractor(
     }
 
     private fun onTrack(index: Int, mime: String, width: Int, height: Int, channels: Int, sampleRate: Int, pcmEncoding: Int, selectionFlags: Int, bitRate: Int, blockAlign: Int, extra: ByteArray, language: String?) {
+        if (mime == MimeTypes.AUDIO_AAC && extra.isEmpty()) {
+            addAdtsTrack(index, selectionFlags, bitRate, language)
+            return
+        }
         if (subtitleRenderingMode == SubtitleRenderingMode.MEDIA3) {
             // These parsers require initialization data, which some containers omit.
             when (mime) {
@@ -170,6 +179,24 @@ internal class FfmpegProgressiveMediaExtractor(
         tracks[index] = output.track(index, type).also { it.format(built) }
     }
 
+    private fun addAdtsTrack(index: Int, selectionFlags: Int, bitRate: Int, language: String?) {
+        // FFmpeg's ADTS packets carry the decoder configuration in their headers.
+        val track = output.track(index, C.TRACK_TYPE_AUDIO)
+        val adtsOutput = object : ExtractorOutput by output {
+            override fun track(id: Int, type: Int): TrackOutput = object : TrackOutput by track {
+                override fun format(format: Format) {
+                    track.format(format.buildUpon()
+                        .setSelectionFlags(selectionFlags)
+                        .setAverageBitrate(bitRate)
+                        .build())
+                }
+            }
+        }
+        adtsReaders[index] = AdtsReader(false, language, 0, MimeTypes.AUDIO_AAC).apply {
+            createTracks(adtsOutput, TrackIdGenerator(index, 1))
+        }
+    }
+
     private fun onVideoFormat(index: Int, rotation: Int, ratio: Float, primaries: Int, range: Int, transfer: Int, hdrStaticInfo: ByteArray?) {
         val format = checkNotNull(formats[index]).buildUpon().setRotationDegrees(rotation)
         if (ratio > 0) format.setPixelWidthHeightRatio(ratio)
@@ -182,7 +209,9 @@ internal class FfmpegProgressiveMediaExtractor(
     }
 
     private fun onTracksEnded(durationUs: Long, seekable: Boolean) {
-        if (tracks.isEmpty()) throw ParserException.createForUnsupportedContainerFeature("No supported FFmpeg tracks")
+        if (tracks.isEmpty() && adtsReaders.isEmpty()) {
+            throw ParserException.createForUnsupportedContainerFeature("No supported FFmpeg tracks")
+        }
         output.endTracks()
         output.seekMap(object : SeekMap {
             override fun isSeekable() = seekable && durationUs != C.TIME_UNSET
@@ -203,6 +232,11 @@ internal class FfmpegProgressiveMediaExtractor(
     }
 
     private fun onSample(index: Int, timeUs: Long, durationUs: Long, flags: Int, bytes: ByteArray) {
+        adtsReaders[index]?.let { adts ->
+            adts.packetStarted(timeUs, 0)
+            adts.consume(ParsableByteArray(bytes))
+            return
+        }
         val track = tracks[index] ?: return
         val data = when (mimes[index]) {
             MimeTypes.TEXT_SSA -> ("Dialogue: 0:00:00.00,${subtitleTime(durationUs, true)},".toByteArray() + bytes)

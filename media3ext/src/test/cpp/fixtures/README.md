@@ -47,6 +47,19 @@ base-layer pixels. The muxer was given mastering primaries R(35400,14600),
 G(8500,39850), B(6550,2300), white(15635,16450) in units of 1/50000, mastering
 luminance 0.005–1000 cd/m², MaxCLL 1000 and MaxFALL 400.
 
+`dolby-vision-profile81.mkv` uses the same synthetic HEVC base layer, with the
+Matroska Dolby Vision configuration changed to profile 8, compatibility ID 1.
+To regenerate it, replace the unique hex sequence `6476634341ed9801000e3560`
+in `dolby-vision-profile7.mkv` with `6476634341ed980100103510`.
+It tests signaling of the HDR10-compatible base layer.
+
+`aac-adts.ts` contains a synthetic 48 kHz AAC tone in MPEG-TS:
+
+```sh
+ffmpeg -f lavfi -i 'sine=frequency=440:sample_rate=48000:duration=0.15' \
+  -c:a aac -vn -f mpegts aac-adts.ts
+```
+
 `hevc-hdr10.mp4` contains 12 synthetic frames of HEVC Main 10 at 96×64 and 24 fps.
 It uses limited-range BT.2020/PQ with mastering and content light metadata in the
 video bitstream. Generate it with FFmpeg 9.0.2:

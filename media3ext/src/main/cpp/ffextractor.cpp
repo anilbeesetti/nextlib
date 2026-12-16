@@ -197,7 +197,10 @@ bool canExtractHdr10(const AVCodecParameters *params, const AVPacketSideData *do
     if (params->color_range != AVCOL_RANGE_MPEG ||
         dolbyVision->size < sizeof(AVDOVIDecoderConfigurationRecord)) return false;
     const auto *config = reinterpret_cast<const AVDOVIDecoderConfigurationRecord *>(dolbyVision->data);
-    return config->dv_profile == 7 && config->bl_present_flag && config->dv_bl_signal_compatibility_id == 6;
+    if (!config->bl_present_flag) return false;
+    return (config->dv_profile == 7 && config->dv_bl_signal_compatibility_id == 6) ||
+        (config->dv_profile == 8 && config->dv_bl_signal_compatibility_id == 1 &&
+         !config->el_present_flag && params->profile == AV_PROFILE_HEVC_MAIN_10);
 }
 
 jbyteArray hdrStaticInfo(JNIEnv *env, const AVCodecParameters *params) {

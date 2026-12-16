@@ -131,11 +131,20 @@ class FfmpegProgressiveMediaExtractorTest {
 
     @Test
     fun exposesDolbyVisionProfile7BaseLayerWithHdr10Metadata() {
+        checkDolbyVisionHdr10BaseLayer("dolby-vision-profile7.mkv")
+    }
+
+    @Test
+    fun exposesDolbyVisionProfile81BaseLayerWithHdr10Metadata() {
+        checkDolbyVisionHdr10BaseLayer("dolby-vision-profile81.mkv")
+    }
+
+    private fun checkDolbyVisionHdr10BaseLayer(name: String) {
         lateinit var video: Format
         val track = object : TrackOutput by DiscardingTrackOutput() {
             override fun format(format: Format) { video = format }
         }
-        readFixture("dolby-vision-profile7.mkv", C.TRACK_TYPE_VIDEO, track) { extractor ->
+        readFixture(name, C.TRACK_TYPE_VIDEO, track) { extractor ->
             assertEquals(MimeTypes.VIDEO_H265, video.sampleMimeType)
             assertTrue(video.initializationData.isNotEmpty())
             val color = checkNotNull(video.colorInfo)
@@ -149,6 +158,36 @@ class FfmpegProgressiveMediaExtractorTest {
             }
             assertArrayEquals(staticInfo.array(), color.hdrStaticInfo)
             assertEquals(Extractor.RESULT_CONTINUE, extractor.read(PositionHolder()))
+        }
+    }
+
+    @Test
+    fun convertsTransportStreamAdtsToRawAac() {
+        lateinit var audio: Format
+        lateinit var sample: ByteArray
+        val timestamps = mutableListOf<Long>()
+        val track = object : TrackOutput by DiscardingTrackOutput() {
+            override fun format(format: Format) { audio = format }
+            override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
+                sample = ByteArray(length)
+                data.readBytes(sample, 0, length)
+            }
+            override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) {
+                timestamps += timeUs
+            }
+        }
+        readFixture("aac-adts.ts", C.TRACK_TYPE_AUDIO, track) { extractor ->
+            val position = PositionHolder()
+            assertEquals(Extractor.RESULT_CONTINUE, extractor.read(position))
+            assertEquals(MimeTypes.AUDIO_AAC, audio.sampleMimeType)
+            assertEquals(48000, audio.sampleRate)
+            assertArrayEquals(byteArrayOf(0x11, 0x88.toByte()), audio.initializationData.single())
+            assertTrue(sample.size > 2)
+            assertTrue((sample[0].toInt() and 0xff) != 0xff || (sample[1].toInt() and 0xf0) != 0xf0)
+            assertEquals(listOf(0L), timestamps)
+            extractor.seek(0, 0)
+            assertEquals(Extractor.RESULT_CONTINUE, extractor.read(position))
+            assertEquals(listOf(0L, 0L), timestamps)
         }
     }
 
