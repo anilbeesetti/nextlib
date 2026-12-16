@@ -187,11 +187,15 @@ const AVPacketSideData *sideData(const AVCodecParameters *params, AVPacketSideDa
 
 bool canExtractHdr10(const AVCodecParameters *params, const AVPacketSideData *dolbyVision) {
     if (params->codec_id != AV_CODEC_ID_HEVC || params->color_primaries != AVCOL_PRI_BT2020 ||
-        params->color_range != AVCOL_RANGE_MPEG || params->color_trc != AVCOL_TRC_SMPTE2084) {
+        params->color_trc != AVCOL_TRC_SMPTE2084) {
         return false;
     }
-    if (!dolbyVision) return params->profile == AV_PROFILE_HEVC_MAIN_10;
-    if (dolbyVision->size < sizeof(AVDOVIDecoderConfigurationRecord)) return false;
+    if (!dolbyVision) {
+        return params->profile == AV_PROFILE_HEVC_MAIN_10 &&
+            (params->color_range == AVCOL_RANGE_MPEG || params->color_range == AVCOL_RANGE_JPEG);
+    }
+    if (params->color_range != AVCOL_RANGE_MPEG ||
+        dolbyVision->size < sizeof(AVDOVIDecoderConfigurationRecord)) return false;
     const auto *config = reinterpret_cast<const AVDOVIDecoderConfigurationRecord *>(dolbyVision->data);
     return config->dv_profile == 7 && config->bl_present_flag && config->dv_bl_signal_compatibility_id == 6;
 }

@@ -59,6 +59,17 @@ ffmpeg -f lavfi -i 'testsrc2=size=96x64:rate=24:duration=0.5' -an \
   hevc-hdr10.mp4
 ```
 
+`hevc-hdr10-full-range.mov` uses 12 full-range BT.2020/PQ frames with an
+`hvc1` sample entry. Generate it with FFmpeg 9.0.2:
+
+```sh
+ffmpeg -f lavfi -i 'testsrc2=size=96x64:rate=60000/1001' -frames:v 12 -an \
+  -c:v libx265 -pix_fmt yuv420p10le -color_range pc -color_primaries bt2020 \
+  -color_trc smpte2084 -colorspace bt2020nc -tag:v hvc1 \
+  -x265-params 'pools=1:log-level=error:range=full:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc' \
+  hevc-hdr10-full-range.mov
+```
+
 `truehd-laced.mka` contains 300 ms of a generated 440 Hz sine wave encoded as
 48 kHz TrueHD. It was muxed into three Matroska SimpleBlocks with Xiph lacing
 of 120 access units each, anchored at 0, 100, and 200 ms. There are no per-frame

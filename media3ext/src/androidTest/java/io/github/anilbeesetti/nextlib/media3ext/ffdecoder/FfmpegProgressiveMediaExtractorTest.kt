@@ -101,17 +101,26 @@ class FfmpegProgressiveMediaExtractorTest {
     }
 
     @Test
-    fun exposesHdr10HevcMp4WithBt2020PqColorInfo() {
+    fun exposesLimitedRangeHdr10HevcMp4() {
+        checkHdr10ColorInfo("hevc-hdr10.mp4", C.COLOR_RANGE_LIMITED)
+    }
+
+    @Test
+    fun exposesFullRangeHdr10HevcMov() {
+        checkHdr10ColorInfo("hevc-hdr10-full-range.mov", C.COLOR_RANGE_FULL)
+    }
+
+    private fun checkHdr10ColorInfo(name: String, colorRange: Int) {
         lateinit var video: Format
         val track = object : TrackOutput by DiscardingTrackOutput() {
             override fun format(format: Format) { video = format }
         }
-        readFixture("hevc-hdr10.mp4", C.TRACK_TYPE_VIDEO, track) { extractor ->
+        readFixture(name, C.TRACK_TYPE_VIDEO, track) { extractor ->
             assertEquals(MimeTypes.VIDEO_H265, video.sampleMimeType)
             assertTrue(video.initializationData.isNotEmpty())
             val color = checkNotNull(video.colorInfo)
             assertEquals(C.COLOR_SPACE_BT2020, color.colorSpace)
-            assertEquals(C.COLOR_RANGE_LIMITED, color.colorRange)
+            assertEquals(colorRange, color.colorRange)
             assertEquals(C.COLOR_TRANSFER_ST2084, color.colorTransfer)
             val position = PositionHolder()
             assertEquals(Extractor.RESULT_CONTINUE, extractor.read(position))
