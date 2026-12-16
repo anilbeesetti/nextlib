@@ -47,6 +47,18 @@ base-layer pixels. The muxer was given mastering primaries R(35400,14600),
 G(8500,39850), B(6550,2300), white(15635,16450) in units of 1/50000, mastering
 luminance 0.005–1000 cd/m², MaxCLL 1000 and MaxFALL 400.
 
+`hevc-hdr10.mp4` contains 12 synthetic frames of HEVC Main 10 at 96×64 and 24 fps.
+It uses limited-range BT.2020/PQ with mastering and content light metadata in the
+video bitstream. Generate it with FFmpeg 9.0.2:
+
+```sh
+ffmpeg -f lavfi -i 'testsrc2=size=96x64:rate=24:duration=0.5' -an \
+  -c:v libx265 -pix_fmt yuv420p10le -color_primaries bt2020 -color_trc smpte2084 \
+  -colorspace bt2020nc -tag:v hev1 \
+  -x265-params 'pools=1:log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,50):max-cll=1000,400:repeat-headers=1' \
+  hevc-hdr10.mp4
+```
+
 `truehd-laced.mka` contains 300 ms of a generated 440 Hz sine wave encoded as
 48 kHz TrueHD. It was muxed into three Matroska SimpleBlocks with Xiph lacing
 of 120 access units each, anchored at 0, 100, and 200 ms. There are no per-frame

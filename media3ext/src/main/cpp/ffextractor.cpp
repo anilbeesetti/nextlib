@@ -184,13 +184,14 @@ const AVPacketSideData *sideData(const AVCodecParameters *params, AVPacketSideDa
     return av_packet_side_data_get(params->coded_side_data, params->nb_coded_side_data, type);
 }
 
-bool hasHdr10DolbyVisionBaseLayer(const AVCodecParameters *params, const AVPacketSideData *side) {
-    if (!side || side->size < sizeof(AVDOVIDecoderConfigurationRecord) ||
-        params->codec_id != AV_CODEC_ID_HEVC || params->color_primaries != AVCOL_PRI_BT2020 ||
+bool canExtractHdr10(const AVCodecParameters *params, const AVPacketSideData *dolbyVision) {
+    if (params->codec_id != AV_CODEC_ID_HEVC || params->color_primaries != AVCOL_PRI_BT2020 ||
         params->color_range != AVCOL_RANGE_MPEG || params->color_trc != AVCOL_TRC_SMPTE2084) {
         return false;
     }
-    const auto *config = reinterpret_cast<const AVDOVIDecoderConfigurationRecord *>(side->data);
+    if (!dolbyVision) return params->profile == AV_PROFILE_HEVC_MAIN_10;
+    if (dolbyVision->size < sizeof(AVDOVIDecoderConfigurationRecord)) return false;
+    const auto *config = reinterpret_cast<const AVDOVIDecoderConfigurationRecord *>(dolbyVision->data);
     return config->dv_profile == 7 && config->bl_present_flag && config->dv_bl_signal_compatibility_id == 6;
 }
 
@@ -288,8 +289,8 @@ Java_io_github_anilbeesetti_nextlib_media3ext_ffdecoder_FfmpegProgressiveMediaEx
         AVCodecParameters *p = stream->codecpar;
         if (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) continue;
         const auto *dolbyVision = sideData(p, AV_PKT_DATA_DOVI_CONF);
-        const bool hdr10BaseLayer = hasHdr10DolbyVisionBaseLayer(p, dolbyVision);
-        if (!hdr10BaseLayer && (dolbyVision || p->color_trc == AVCOL_TRC_SMPTE2084 ||
+        const bool hdr10 = canExtractHdr10(p, dolbyVision);
+        if (!hdr10 && (dolbyVision || p->color_trc == AVCOL_TRC_SMPTE2084 ||
             p->color_trc == AVCOL_TRC_ARIB_STD_B67 || sideData(p, AV_PKT_DATA_MASTERING_DISPLAY_METADATA))) {
             fail(env, "HDR metadata is not supported by FFmpeg extraction; use HW"); break;
         }
@@ -330,7 +331,8 @@ Java_io_github_anilbeesetti_nextlib_media3ext_ffdecoder_FfmpegProgressiveMediaEx
             int rotation = std::isfinite(degrees) ? (static_cast<int>(std::round(degrees)) % 360 + 360) % 360 : 0;
             float ratio = p->sample_aspect_ratio.num > 0 && p->sample_aspect_ratio.den > 0
                 ? static_cast<float>(av_q2d(p->sample_aspect_ratio)) : 0;
-            jbyteArray hdr = hdr10BaseLayer ? hdrStaticInfo(env, p) : nullptr;
+            // In-band HDR metadata also remains in the HEVC access units.
+            jbyteArray hdr = hdr10 ? hdrStaticInfo(env, p) : nullptr;
             if (!env->ExceptionCheck()) {
                 env->CallVoidMethod(owner, videoFormat, static_cast<jint>(i), rotation, ratio,
                                    p->color_primaries, p->color_range, p->color_trc, hdr);
