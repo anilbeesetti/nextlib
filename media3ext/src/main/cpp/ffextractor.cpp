@@ -203,20 +203,35 @@ bool canExtractHdr10(const AVCodecParameters *params, const AVPacketSideData *do
          !config->el_present_flag && params->profile == AV_PROFILE_HEVC_MAIN_10);
 }
 
-int dolbyVisionHlgLevel(const AVCodecParameters *params, const AVPacketSideData *dolbyVision) {
+const AVDOVIDecoderConfigurationRecord *supportedDolbyVisionConfig(
+        const AVCodecParameters *params, const AVPacketSideData *dolbyVision, bool isMpegTs) {
     if (!dolbyVision || dolbyVision->size < sizeof(AVDOVIDecoderConfigurationRecord) ||
-        params->codec_id != AV_CODEC_ID_HEVC || params->profile != AV_PROFILE_HEVC_MAIN_10 ||
-        params->color_primaries != AVCOL_PRI_BT2020 || params->color_trc != AVCOL_TRC_ARIB_STD_B67 ||
-        (params->color_range != AVCOL_RANGE_MPEG && params->color_range != AVCOL_RANGE_JPEG)) {
-        return 0;
+        params->codec_id != AV_CODEC_ID_HEVC || params->profile != AV_PROFILE_HEVC_MAIN_10) {
+        return nullptr;
     }
     const auto *config = reinterpret_cast<const AVDOVIDecoderConfigurationRecord *>(dolbyVision->data);
-    if (config->dv_profile != 8 || config->dv_bl_signal_compatibility_id != 4 ||
-        !config->bl_present_flag || !config->rpu_present_flag || config->el_present_flag ||
+    if (!config->bl_present_flag || !config->rpu_present_flag ||
         config->dv_level < 1 || config->dv_level > 13) {
-        return 0;
+        return nullptr;
     }
-    return config->dv_level;
+    if (config->dv_profile == 8 && config->dv_bl_signal_compatibility_id == 4 &&
+        !config->el_present_flag && params->color_primaries == AVCOL_PRI_BT2020 &&
+        params->color_trc == AVCOL_TRC_ARIB_STD_B67 &&
+        (params->color_range == AVCOL_RANGE_MPEG || params->color_range == AVCOL_RANGE_JPEG)) {
+        return config;
+    }
+
+    // FFmpeg reports CCID 0 when an old four-byte TS descriptor omits the CCID.
+    const bool legacyTs = isMpegTs && config->dv_version_major == 1 &&
+        config->dv_version_minor == 0 && config->dv_bl_signal_compatibility_id == 0 &&
+        params->color_primaries == AVCOL_PRI_UNSPECIFIED && params->color_trc == AVCOL_TRC_UNSPECIFIED;
+    if (config->dv_profile == 4 && config->el_present_flag && params->color_range == AVCOL_RANGE_MPEG &&
+        (params->color_primaries == AVCOL_PRI_UNSPECIFIED || params->color_primaries == AVCOL_PRI_BT709) &&
+        (params->color_trc == AVCOL_TRC_UNSPECIFIED || params->color_trc == AVCOL_TRC_BT709) &&
+        (config->dv_bl_signal_compatibility_id == 2 || legacyTs)) {
+        return config;
+    }
+    return nullptr;
 }
 
 jbyteArray hdrStaticInfo(JNIEnv *env, const AVCodecParameters *params) {
@@ -263,7 +278,7 @@ Java_io_github_anilbeesetti_nextlib_media3ext_ffdecoder_FfmpegProgressiveMediaEx
     d->seekInput = env->GetMethodID(cls, "seekInput", "(J)J");
     d->sample = env->GetMethodID(cls, "onSample", "(IJJI[B)V");
     jmethodID track = env->GetMethodID(cls, "onTrack", "(ILjava/lang/String;IIIIIIII[BLjava/lang/String;)V");
-    jmethodID videoFormat = env->GetMethodID(cls, "onVideoFormat", "(IIFIIII[B)V");
+    jmethodID videoFormat = env->GetMethodID(cls, "onVideoFormat", "(IIFIIIII[B)V");
     jmethodID ended = env->GetMethodID(cls, "onTracksEnded", "(JZ)V");
     env->DeleteLocalRef(cls);
     if (env->ExceptionCheck()) { delete d; return 0; }
@@ -308,14 +323,15 @@ Java_io_github_anilbeesetti_nextlib_media3ext_ffdecoder_FfmpegProgressiveMediaEx
     }
     d->supported.resize(d->format->nb_streams, false);
     d->trueHdClocks.resize(d->format->nb_streams);
+    const bool isMpegTs = std::strcmp(d->format->iformat->name, "mpegts") == 0;
     for (unsigned i = 0; i < d->format->nb_streams && !env->ExceptionCheck(); i++) {
         AVStream *stream = d->format->streams[i];
         AVCodecParameters *p = stream->codecpar;
         if (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) continue;
         const auto *dolbyVision = sideData(p, AV_PKT_DATA_DOVI_CONF);
         const bool hdr10 = canExtractHdr10(p, dolbyVision);
-        const int hlgDolbyVisionLevel = dolbyVisionHlgLevel(p, dolbyVision);
-        if (!hdr10 && !hlgDolbyVisionLevel && (dolbyVision || p->color_trc == AVCOL_TRC_SMPTE2084 ||
+        const auto *dolbyVisionConfig = supportedDolbyVisionConfig(p, dolbyVision, isMpegTs);
+        if (!hdr10 && !dolbyVisionConfig && (dolbyVision || p->color_trc == AVCOL_TRC_SMPTE2084 ||
             p->color_trc == AVCOL_TRC_ARIB_STD_B67 || sideData(p, AV_PKT_DATA_MASTERING_DISPLAY_METADATA))) {
             fail(env, "HDR metadata is not supported by FFmpeg extraction; use HW"); break;
         }
@@ -360,7 +376,9 @@ Java_io_github_anilbeesetti_nextlib_media3ext_ffdecoder_FfmpegProgressiveMediaEx
             jbyteArray hdr = hdr10 ? hdrStaticInfo(env, p) : nullptr;
             if (!env->ExceptionCheck()) {
                 env->CallVoidMethod(owner, videoFormat, static_cast<jint>(i), rotation, ratio,
-                                   p->color_primaries, p->color_range, p->color_trc, hlgDolbyVisionLevel, hdr);
+                                   p->color_primaries, p->color_range, p->color_trc,
+                                   dolbyVisionConfig ? dolbyVisionConfig->dv_profile : 0,
+                                   dolbyVisionConfig ? dolbyVisionConfig->dv_level : 0, hdr);
             }
             if (hdr) env->DeleteLocalRef(hdr);
         }

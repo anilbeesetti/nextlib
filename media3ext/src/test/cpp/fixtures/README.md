@@ -53,6 +53,19 @@ To regenerate it, replace the unique hex sequence `6476634341ed9801000e3560`
 in `dolby-vision-profile7.mkv` with `6476634341ed980100103510`.
 It tests signaling of the HDR10-compatible base layer.
 
+`dolby-vision-profile4.ts` contains 12 synthetic Main 10 HEVC frames at
+96×64 and 24000/1001 fps without VUI color description. Its PMT carries the
+legacy Dolby Vision profile 4, level 6 descriptor `b00401000837`.
+It tests signaling and HEVC fallback eligibility.
+
+```sh
+ffmpeg -f lavfi -i 'testsrc2=size=96x64:rate=24000/1001' -frames:v 12 -an \
+  -c:v libx265 -pix_fmt yuv420p10le -color_range tv -f mpegts synthetic.ts
+```
+
+Append the six descriptor bytes to the HEVC entry in each PMT section. Increase
+the ES info length and section length by six, then recompute the MPEG-2 CRC-32.
+
 `dolby-vision-profile84.mov` contains 12 synthetic full-range BT.2020 HLG
 HEVC frames and a Dolby Vision profile 8, level 6, compatibility ID 4 record.
 It tests Dolby Vision signaling and the HLG-compatible base layer. Encode the

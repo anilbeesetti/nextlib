@@ -204,15 +204,16 @@ internal class FfmpegProgressiveMediaExtractor(
         primaries: Int,
         range: Int,
         transfer: Int,
-        dolbyVisionHlgLevel: Int,
+        dolbyVisionProfile: Int,
+        dolbyVisionLevel: Int,
         hdrStaticInfo: ByteArray?,
     ) {
         val format = checkNotNull(formats[index]).buildUpon().setRotationDegrees(rotation)
         if (ratio > 0) format.setPixelWidthHeightRatio(ratio)
-        if (dolbyVisionHlgLevel > 0) {
-            // Use the existing HEVC initialization data for the HLG-compatible base layer.
+        if (dolbyVisionProfile > 0) {
+            // Keep the HEVC initialization data for hardware base-layer fallback.
             format.setSampleMimeType(MimeTypes.VIDEO_DOLBY_VISION)
-                .setCodecs(CodecSpecificDataUtil.buildDolbyVisionCodecString(8, dolbyVisionHlgLevel))
+                .setCodecs(CodecSpecificDataUtil.buildDolbyVisionCodecString(dolbyVisionProfile, dolbyVisionLevel))
         }
         format.setColorInfo(ColorInfo.Builder()
             .setColorSpace(ColorInfo.isoColorPrimariesToColorSpace(primaries))

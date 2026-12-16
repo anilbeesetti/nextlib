@@ -132,6 +132,33 @@ class FfmpegProgressiveMediaExtractorTest {
     }
 
     @Test
+    fun exposesLegacyDolbyVisionProfile4WithHevcFallback() {
+        lateinit var video: Format
+        lateinit var sample: ByteArray
+        val track = object : TrackOutput by DiscardingTrackOutput() {
+            override fun format(format: Format) { video = format }
+            override fun sampleData(data: ParsableByteArray, length: Int) {
+                sample = ByteArray(length)
+                data.readBytes(sample, 0, length)
+            }
+        }
+        readFixture("dolby-vision-profile4.ts", C.TRACK_TYPE_VIDEO, track) { extractor ->
+            assertEquals(MimeTypes.VIDEO_DOLBY_VISION, video.sampleMimeType)
+            assertEquals("dvhe.04.06", video.codecs)
+            assertEquals(MimeTypes.VIDEO_H265, MediaCodecUtil.getAlternativeCodecMimeType(video))
+            val color = checkNotNull(video.colorInfo)
+            assertEquals(C.COLOR_RANGE_LIMITED, color.colorRange)
+            assertEquals(Format.NO_VALUE, color.colorTransfer)
+            assertNull(color.hdrStaticInfo)
+            val position = PositionHolder()
+            assertEquals(Extractor.RESULT_CONTINUE, extractor.read(position))
+            assertTrue(sample.toList().windowed(3).any { it == listOf<Byte>(0, 0, 1) })
+            extractor.seek(0, 0)
+            assertEquals(Extractor.RESULT_CONTINUE, extractor.read(position))
+        }
+    }
+
+    @Test
     fun exposesDolbyVisionProfile84WithFullRangeHlgFallback() {
         lateinit var video: Format
         val track = object : TrackOutput by DiscardingTrackOutput() {
