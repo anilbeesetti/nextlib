@@ -53,6 +53,24 @@ To regenerate it, replace the unique hex sequence `6476634341ed9801000e3560`
 in `dolby-vision-profile7.mkv` with `6476634341ed980100103510`.
 It tests signaling of the HDR10-compatible base layer.
 
+`dolby-vision-profile84.mov` contains 12 synthetic full-range BT.2020 HLG
+HEVC frames and a Dolby Vision profile 8, level 6, compatibility ID 4 record.
+It tests Dolby Vision signaling and the HLG-compatible base layer. Encode the
+video with FFmpeg 9.0.2:
+
+```sh
+ffmpeg -f lavfi -i 'testsrc2=size=96x64:rate=60000/1001' -frames:v 12 -an \
+  -c:v libx265 -pix_fmt yuv420p10le -color_range pc -color_primaries bt2020 \
+  -color_trc arib-std-b67 -colorspace bt2020nc -tag:v hvc1 \
+  -x265-params 'pools=1:log-level=error:range=full:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc' \
+  synthetic-hlg.mov
+```
+
+Append the 32-byte `dvvC` box `00000020647676430100103540` followed by
+19 zero bytes to the `hvc1` sample entry. Increase the sizes of the `hvc1`,
+`stsd`, `stbl`, `minf`, `mdia`, `trak`, and `moov` boxes by 32 bytes.
+The `moov` box follows the media data, so the sample offsets stay valid.
+
 `aac-adts.ts` contains a synthetic 48 kHz AAC tone in MPEG-TS:
 
 ```sh

@@ -5,6 +5,7 @@ import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.ParsableByteArray
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.datasource.ByteArrayDataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.extractor.DiscardingTrackOutput
@@ -18,6 +19,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -122,6 +124,29 @@ class FfmpegProgressiveMediaExtractorTest {
             assertEquals(C.COLOR_SPACE_BT2020, color.colorSpace)
             assertEquals(colorRange, color.colorRange)
             assertEquals(C.COLOR_TRANSFER_ST2084, color.colorTransfer)
+            val position = PositionHolder()
+            assertEquals(Extractor.RESULT_CONTINUE, extractor.read(position))
+            extractor.seek(0, 0)
+            assertEquals(Extractor.RESULT_CONTINUE, extractor.read(position))
+        }
+    }
+
+    @Test
+    fun exposesDolbyVisionProfile84WithFullRangeHlgFallback() {
+        lateinit var video: Format
+        val track = object : TrackOutput by DiscardingTrackOutput() {
+            override fun format(format: Format) { video = format }
+        }
+        readFixture("dolby-vision-profile84.mov", C.TRACK_TYPE_VIDEO, track) { extractor ->
+            assertEquals(MimeTypes.VIDEO_DOLBY_VISION, video.sampleMimeType)
+            assertEquals("dvhe.08.06", video.codecs)
+            assertEquals(MimeTypes.VIDEO_H265, MediaCodecUtil.getAlternativeCodecMimeType(video))
+            assertTrue(video.initializationData.isNotEmpty())
+            val color = checkNotNull(video.colorInfo)
+            assertEquals(C.COLOR_SPACE_BT2020, color.colorSpace)
+            assertEquals(C.COLOR_RANGE_FULL, color.colorRange)
+            assertEquals(C.COLOR_TRANSFER_HLG, color.colorTransfer)
+            assertNull(color.hdrStaticInfo)
             val position = PositionHolder()
             assertEquals(Extractor.RESULT_CONTINUE, extractor.read(position))
             extractor.seek(0, 0)

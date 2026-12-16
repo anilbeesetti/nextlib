@@ -197,9 +197,23 @@ internal class FfmpegProgressiveMediaExtractor(
         }
     }
 
-    private fun onVideoFormat(index: Int, rotation: Int, ratio: Float, primaries: Int, range: Int, transfer: Int, hdrStaticInfo: ByteArray?) {
+    private fun onVideoFormat(
+        index: Int,
+        rotation: Int,
+        ratio: Float,
+        primaries: Int,
+        range: Int,
+        transfer: Int,
+        dolbyVisionHlgLevel: Int,
+        hdrStaticInfo: ByteArray?,
+    ) {
         val format = checkNotNull(formats[index]).buildUpon().setRotationDegrees(rotation)
         if (ratio > 0) format.setPixelWidthHeightRatio(ratio)
+        if (dolbyVisionHlgLevel > 0) {
+            // Use the existing HEVC initialization data for the HLG-compatible base layer.
+            format.setSampleMimeType(MimeTypes.VIDEO_DOLBY_VISION)
+                .setCodecs(CodecSpecificDataUtil.buildDolbyVisionCodecString(8, dolbyVisionHlgLevel))
+        }
         format.setColorInfo(ColorInfo.Builder()
             .setColorSpace(ColorInfo.isoColorPrimariesToColorSpace(primaries))
             .setColorRange(when (range) { 1 -> C.COLOR_RANGE_LIMITED; 2 -> C.COLOR_RANGE_FULL; else -> Format.NO_VALUE })
