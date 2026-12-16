@@ -66,6 +66,16 @@ ffmpeg -f lavfi -i 'testsrc2=size=96x64:rate=24000/1001' -frames:v 12 -an \
 Append the six descriptor bytes to the HEVC entry in each PMT section. Increase
 the ES info length and section length by six, then recompute the MPEG-2 CRC-32.
 
+`seek-long-gop.ts` has closed HEVC groups with keyframes four seconds apart.
+It tests accurate seeks between keyframes, including near end of file:
+
+```sh
+ffmpeg -f lavfi -i 'testsrc2=size=96x64:rate=10:duration=9' -an \
+  -c:v libx265 -pix_fmt yuv420p \
+  -x265-params 'pools=1:log-level=error:keyint=40:min-keyint=40:scenecut=0:open-gop=0' \
+  -f mpegts seek-long-gop.ts
+```
+
 `dolby-vision-profile84.mov` contains 12 synthetic full-range BT.2020 HLG
 HEVC frames and a Dolby Vision profile 8, level 6, compatibility ID 4 record.
 It tests Dolby Vision signaling and the HLG-compatible base layer. Encode the

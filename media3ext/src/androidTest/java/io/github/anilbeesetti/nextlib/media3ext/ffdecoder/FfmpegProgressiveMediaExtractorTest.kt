@@ -132,6 +132,29 @@ class FfmpegProgressiveMediaExtractorTest {
     }
 
     @Test
+    fun seeksToThePrecedingKeyframeInMpegTs() {
+        val samples = mutableListOf<Pair<Long, Int>>()
+        val track = object : TrackOutput by DiscardingTrackOutput() {
+            override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) {
+                samples += timeUs to flags
+            }
+        }
+        readFixture("seek-long-gop.ts", C.TRACK_TYPE_VIDEO, track) { extractor ->
+            val position = PositionHolder()
+            for ((targetUs, keyframeUs) in listOf(
+                5_300_000L to 4_000_000L,
+                8_850_000L to 8_000_000L,
+                1_700_000L to 0L,
+            )) {
+                samples.clear()
+                extractor.seek(0, targetUs)
+                assertEquals(Extractor.RESULT_CONTINUE, extractor.read(position))
+                assertEquals(listOf(keyframeUs to C.BUFFER_FLAG_KEY_FRAME), samples)
+            }
+        }
+    }
+
+    @Test
     fun exposesLegacyDolbyVisionProfile4WithHevcFallback() {
         lateinit var video: Format
         lateinit var sample: ByteArray

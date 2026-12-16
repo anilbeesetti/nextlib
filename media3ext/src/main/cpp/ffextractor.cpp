@@ -265,6 +265,53 @@ jbyteArray hdrStaticInfo(JNIEnv *env, const AVCodecParameters *params) {
     if (data) env->SetByteArrayRegion(data, 0, sizeof(bytes), reinterpret_cast<const jbyte *>(bytes));
     return data;
 }
+
+int seekMpegTsVideo(Demuxer *d, int streamIndex, int64_t timeUs) {
+    AVRational timeBase = d->format->streams[streamIndex]->time_base;
+    int64_t timestamp = av_rescale_q(av_sat_add64(timeUs, d->startUs), AV_TIME_BASE_Q, timeBase);
+
+    // The TS demuxer's timestamp index can point into a GOP. Locate a real keyframe
+    // before the target so Media3 can decode the intervening frames as preroll.
+    constexpr int64_t lookbackSeconds[] = {2, 6, 14};
+    constexpr int maxScanPackets = 4096;
+    constexpr int64_t maxScanBytes = 64 * 1024 * 1024;
+    for (auto seconds : lookbackSeconds) {
+        int64_t probeUs = std::max<int64_t>(0, timeUs - seconds * AV_TIME_BASE);
+        bool fromStart = probeUs == 0;
+        int64_t probeTimestamp = av_rescale_q(av_sat_add64(probeUs, d->startUs), AV_TIME_BASE_Q, timeBase);
+        int result = fromStart ? av_seek_frame(d->format, streamIndex, 0, AVSEEK_FLAG_BYTE)
+            : av_seek_frame(d->format, streamIndex, probeTimestamp, AVSEEK_FLAG_BACKWARD);
+        if (d->env->ExceptionCheck()) return AVERROR_EXTERNAL;
+        if (result < 0) continue;
+
+        int64_t keyPosition = -1;
+        int64_t scannedBytes = 0;
+        for (int i = 0; i < maxScanPackets && scannedBytes < maxScanBytes; i++) {
+            av_packet_unref(d->packet);
+            result = av_read_frame(d->format, d->packet);
+            if (d->env->ExceptionCheck()) return AVERROR_EXTERNAL;
+            if (result == AVERROR_EOF) break;
+            if (result < 0) return result;
+            const AVPacket *packet = d->packet;
+            scannedBytes += packet->size;
+            if (packet->stream_index != streamIndex) continue;
+
+            int64_t pts = packet->pts == AV_NOPTS_VALUE ? packet->dts : packet->pts;
+            if ((packet->flags & (AV_PKT_FLAG_KEY | AV_PKT_FLAG_CORRUPT)) == AV_PKT_FLAG_KEY &&
+                packet->pos >= 0 && pts != AV_NOPTS_VALUE && pts <= timestamp) {
+                keyPosition = packet->pos;
+            }
+            int64_t dts = packet->dts == AV_NOPTS_VALUE ? pts : packet->dts;
+            if (dts != AV_NOPTS_VALUE && dts > timestamp) break;
+        }
+        av_packet_unref(d->packet);
+        if (keyPosition >= 0 || fromStart) {
+            return av_seek_frame(d->format, streamIndex, std::max<int64_t>(0, keyPosition), AVSEEK_FLAG_BYTE);
+        }
+    }
+
+    return av_seek_frame(d->format, streamIndex, timestamp, AVSEEK_FLAG_BACKWARD);
+}
 }
 
 extern "C" JNIEXPORT jlong JNICALL
@@ -447,9 +494,12 @@ Java_io_github_anilbeesetti_nextlib_media3ext_ffdecoder_FfmpegProgressiveMediaEx
         if (streamIndex < 0 && type == AVMEDIA_TYPE_AUDIO) streamIndex = static_cast<int>(i);
     }
     if (streamIndex < 0) { fail(env, "No seekable media track"); return; }
-    int64_t timestamp = av_rescale_q(timeUs + d->startUs, AV_TIME_BASE_Q,
-                                    d->format->streams[streamIndex]->time_base);
-    int result = av_seek_frame(d->format, streamIndex, timestamp, AVSEEK_FLAG_BACKWARD);
+    const auto *stream = d->format->streams[streamIndex];
+    int64_t timestamp = av_rescale_q(av_sat_add64(timeUs, d->startUs), AV_TIME_BASE_Q, stream->time_base);
+    int result = stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+        std::strcmp(d->format->iformat->name, "mpegts") == 0
+        ? seekMpegTsVideo(d, streamIndex, timeUs)
+        : av_seek_frame(d->format, streamIndex, timestamp, AVSEEK_FLAG_BACKWARD);
     if (result < 0) fail(env, "Cannot seek FFmpeg container", result);
     else std::fill(d->trueHdClocks.begin(), d->trueHdClocks.end(), TrueHdClock{});
 }
