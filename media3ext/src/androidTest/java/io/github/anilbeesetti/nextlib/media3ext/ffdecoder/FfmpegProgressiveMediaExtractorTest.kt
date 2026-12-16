@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.datasource.ByteArrayDataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.extractor.DiscardingTrackOutput
@@ -21,6 +22,84 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FfmpegProgressiveMediaExtractorTest {
+    @Test
+    fun exposesVideoFromIvfAndH263From3gp() {
+        for ((name, mime) in listOf(
+            "vp9.ivf" to MimeTypes.VIDEO_VP9,
+            "av1-8bit.ivf" to MimeTypes.VIDEO_AV1,
+            "h263.3gp" to MimeTypes.VIDEO_H263,
+        )) {
+            lateinit var video: Format
+            val timestamps = mutableListOf<Long>()
+            val track = object : TrackOutput by DiscardingTrackOutput() {
+                override fun format(format: Format) { video = format }
+                override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) {
+                    timestamps += timeUs
+                }
+            }
+            readFixture(name, C.TRACK_TYPE_VIDEO, track) { extractor ->
+                assertEquals(name, mime, video.sampleMimeType)
+                assertTrue(name, video.width > 0 && video.height > 0)
+                val position = PositionHolder()
+                repeat(2) { assertEquals(Extractor.RESULT_CONTINUE, extractor.read(position)) }
+                assertEquals(name, 2, timestamps.size)
+                assertEquals(name, 0L, timestamps.first())
+                assertTrue(name, timestamps.last() > timestamps.first())
+                extractor.seek(0, 0)
+                assertEquals(Extractor.RESULT_CONTINUE, extractor.read(position))
+                assertEquals(name, 0L, timestamps.last())
+            }
+        }
+    }
+
+    @Test
+    fun normalizesAuPcmWithoutChangingSampleWidth() {
+        val formats = listOf(
+            2 to C.ENCODING_PCM_8BIT,
+            3 to C.ENCODING_PCM_16BIT,
+            4 to C.ENCODING_PCM_24BIT,
+            5 to C.ENCODING_PCM_32BIT,
+            6 to C.ENCODING_PCM_FLOAT,
+        )
+        for ((auEncoding, pcmEncoding) in formats) {
+            val bytesPerSample = minOf(auEncoding - 1, 4)
+            val source = ByteArray(bytesPerSample * 2) { (it + 1).toByte() }
+            val expected = if (bytesPerSample == 1) {
+                byteArrayOf(-127, -126)
+            } else {
+                source.take(bytesPerSample).reversed().toByteArray() +
+                    source.drop(bytesPerSample).reversed().toByteArray()
+            }
+            val au = ByteBuffer.allocate(24 + source.size)
+                .putInt(0x2e736e64) // .snd
+                .putInt(24)
+                .putInt(source.size)
+                .putInt(auEncoding)
+                .putInt(8000)
+                .putInt(2)
+                .put(source)
+                .array()
+            lateinit var actual: ByteArray
+            val track = object : TrackOutput by DiscardingTrackOutput() {
+                override fun format(format: Format) {
+                    assertEquals(MimeTypes.AUDIO_RAW, format.sampleMimeType)
+                    assertEquals(pcmEncoding, format.pcmEncoding)
+                    assertEquals(2, format.channelCount)
+                }
+                override fun sampleData(data: ParsableByteArray, length: Int) {
+                    actual = ByteArray(length)
+                    data.readBytes(actual, 0, length)
+                }
+            }
+            readMedia("sample.au", au, C.TRACK_TYPE_AUDIO, track) { extractor ->
+                val position = PositionHolder()
+                assertEquals(Extractor.RESULT_CONTINUE, extractor.read(position))
+                assertEquals(Extractor.RESULT_END_OF_INPUT, extractor.read(position))
+            }
+            assertArrayEquals(expected, actual)
+        }
+    }
+
     @Test
     fun exposesDolbyVisionProfile7BaseLayerWithHdr10Metadata() {
         lateinit var video: Format
@@ -72,6 +151,16 @@ class FfmpegProgressiveMediaExtractorTest {
     ) {
         val assets = InstrumentationRegistry.getInstrumentation().context.assets
         val bytes = assets.open(name).use { it.readBytes() }
+        readMedia(name, bytes, trackType, track, check)
+    }
+
+    private fun readMedia(
+        name: String,
+        bytes: ByteArray,
+        trackType: Int,
+        track: TrackOutput,
+        check: (FfmpegProgressiveMediaExtractor) -> Unit,
+    ) {
         val source = ReopeningDataSource(ByteArrayDataSource(bytes))
         val extractor = FfmpegProgressiveMediaExtractor(source, SubtitleRenderingMode.FFMPEG)
         val uri = Uri.parse("memory:///$name")

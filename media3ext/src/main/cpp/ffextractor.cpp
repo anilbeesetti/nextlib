@@ -95,8 +95,53 @@ int64_t seekInput(void *opaque, int64_t offset, int whence) {
     return env->ExceptionCheck() ? AVERROR_EXTERNAL : result;
 }
 
+int pcmEncoding(AVCodecID id) {
+    switch (id) {
+        case AV_CODEC_ID_PCM_S8:
+        case AV_CODEC_ID_PCM_U8: return 3;
+        case AV_CODEC_ID_PCM_S16BE:
+        case AV_CODEC_ID_PCM_S16LE: return 2;
+        case AV_CODEC_ID_PCM_S24BE:
+        case AV_CODEC_ID_PCM_S24LE: return 0x20000000;
+        case AV_CODEC_ID_PCM_S32BE:
+        case AV_CODEC_ID_PCM_S32LE: return 0x30000000;
+        case AV_CODEC_ID_PCM_F32BE:
+        case AV_CODEC_ID_PCM_F32LE: return 4;
+        default: return -1;
+    }
+}
+
+// Media3 expects unsigned 8-bit PCM and little-endian multibyte samples.
+int normalizePcmPacket(AVPacket *packet, const AVCodecParameters *params) {
+    int sampleSize;
+    switch (params->codec_id) {
+        case AV_CODEC_ID_PCM_S8: sampleSize = 1; break;
+        case AV_CODEC_ID_PCM_S16BE: sampleSize = 2; break;
+        case AV_CODEC_ID_PCM_S24BE: sampleSize = 3; break;
+        case AV_CODEC_ID_PCM_S32BE:
+        case AV_CODEC_ID_PCM_F32BE: sampleSize = 4; break;
+        default: return 0;
+    }
+    int channels = params->ch_layout.nb_channels;
+    if (channels <= 0 || packet->size % sampleSize || (packet->size / sampleSize) % channels) {
+        return AVERROR_INVALIDDATA;
+    }
+    int result = av_packet_make_writable(packet);
+    if (result < 0) return result;
+    for (int offset = 0; offset < packet->size; offset += sampleSize) {
+        uint8_t *sample = packet->data + offset;
+        if (sampleSize == 1) {
+            *sample ^= 0x80;
+        } else {
+            std::reverse(sample, sample + sampleSize);
+        }
+    }
+    return 0;
+}
+
 const char *mime(AVCodecID id) {
     switch (id) {
+        case AV_CODEC_ID_H263: return "video/3gpp";
         case AV_CODEC_ID_H264: return "video/avc";
         case AV_CODEC_ID_HEVC: return "video/hevc";
         case AV_CODEC_ID_MPEG1VIDEO: return "video/mpeg";
@@ -122,11 +167,6 @@ const char *mime(AVCodecID id) {
         case AV_CODEC_ID_AMR_WB: return "audio/amr-wb";
         case AV_CODEC_ID_PCM_MULAW: return "audio/g711-mlaw";
         case AV_CODEC_ID_PCM_ALAW: return "audio/g711-alaw";
-        case AV_CODEC_ID_PCM_U8:
-        case AV_CODEC_ID_PCM_S16LE:
-        case AV_CODEC_ID_PCM_S24LE:
-        case AV_CODEC_ID_PCM_S32LE:
-        case AV_CODEC_ID_PCM_F32LE: return "audio/raw";
         case AV_CODEC_ID_AC3: return "audio/ac3";
         case AV_CODEC_ID_EAC3: return "audio/eac3";
         case AV_CODEC_ID_DTS: return "audio/vnd.dts";
@@ -136,7 +176,7 @@ const char *mime(AVCodecID id) {
         case AV_CODEC_ID_HDMV_PGS_SUBTITLE: return "application/pgs";
         case AV_CODEC_ID_DVD_SUBTITLE: return "application/vobsub";
         case AV_CODEC_ID_DVB_SUBTITLE: return "application/dvbsubs";
-        default: return nullptr;
+        default: return pcmEncoding(id) != -1 ? "audio/raw" : nullptr;
     }
 }
 
@@ -217,7 +257,7 @@ Java_io_github_anilbeesetti_nextlib_media3ext_ffdecoder_FfmpegProgressiveMediaEx
     d->format->max_streams = 128;
     AVDictionary *options = nullptr;
     // Only self-contained containers; no playlists or demuxer-created external network/file reads.
-    av_dict_set(&options, "format_whitelist", "mov,matroska,webm,mpeg,mpegts,avi,asf,flv,ogg,wav,mp3,aac,flac,h264,hevc", 0);
+    av_dict_set(&options, "format_whitelist", "mov,matroska,webm,mpeg,mpegts,avi,asf,flv,ogg,wav,aiff,au,mp3,aac,flac,h264,hevc,ivf", 0);
     av_dict_set(&options, "protocol_whitelist", "none", 0);
     int result = avformat_open_input(&d->format, nullptr, nullptr, &options);
     av_dict_free(&options);
@@ -276,17 +316,8 @@ Java_io_github_anilbeesetti_nextlib_media3ext_ffdecoder_FfmpegProgressiveMediaEx
             }
         }
         jstring lang = validLanguage ? env->NewStringUTF(language->value) : nullptr;
-        int pcm = -1;
-        switch (p->codec_id) {
-            case AV_CODEC_ID_PCM_U8: pcm = 3; break;
-            case AV_CODEC_ID_PCM_S16LE: pcm = 2; break;
-            case AV_CODEC_ID_PCM_S24LE: pcm = 0x20000000; break;
-            case AV_CODEC_ID_PCM_S32LE: pcm = 0x30000000; break;
-            case AV_CODEC_ID_PCM_F32LE: pcm = 4; break;
-            default: break;
-        }
         env->CallVoidMethod(owner, track, static_cast<jint>(i), jmime, p->width, p->height,
-                            p->ch_layout.nb_channels, p->sample_rate, pcm,
+                            p->ch_layout.nb_channels, p->sample_rate, pcmEncoding(p->codec_id),
                             ((stream->disposition & AV_DISPOSITION_DEFAULT) ? 1 : 0) |
                             ((stream->disposition & AV_DISPOSITION_FORCED) ? 2 : 0),
                             p->bit_rate > 0 && p->bit_rate <= INT32_MAX ? static_cast<jint>(p->bit_rate) : -1,
@@ -346,6 +377,8 @@ Java_io_github_anilbeesetti_nextlib_media3ext_ffdecoder_FfmpegProgressiveMediaEx
         timeUs = d->trueHdClocks[p->stream_index].timestamp(pts, stream->time_base, stream->codecpar->sample_rate);
     }
     if (timeUs == AV_NOPTS_VALUE) return true;
+    result = normalizePcmPacket(p, stream->codecpar);
+    if (result < 0) { fail(env, "Cannot normalize PCM packet", result); return false; }
     jbyteArray bytes = env->NewByteArray(p->size);
     if (!bytes) return false;
     env->SetByteArrayRegion(bytes, 0, p->size, reinterpret_cast<jbyte *>(p->data));

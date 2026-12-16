@@ -32,6 +32,13 @@ done
 These exercise delayed output, timestamps, EOS, seeking and native frame ownership
 in `FfmpegAv1DecoderTest`. No third-party media is included.
 
+`h263.3gp` contains four synthetic blue frames for the progressive extractor
+test. Generate it with:
+
+```sh
+ffmpeg -f lavfi -i 'color=blue:s=128x96:r=10:d=0.4' -c:v h263 -an h263.3gp
+```
+
 `dolby-vision-profile7.mkv` uses one second of FFmpeg `testsrc2` at 96×64 and 10 fps,
 encoded with libx265 Main 10, limited-range BT.2020 non-constant luminance, and PQ.
 The Matroska track carries synthetic Dolby Vision configuration version 1.0,
