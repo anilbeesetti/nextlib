@@ -95,6 +95,7 @@ int64_t seekInput(void *opaque, int64_t offset, int whence) {
     return env->ExceptionCheck() ? AVERROR_EXTERNAL : result;
 }
 
+// These values are Media3's C.ENCODING_PCM_* constants.
 int pcmEncoding(AVCodecID id) {
     switch (id) {
         case AV_CODEC_ID_PCM_S8:
@@ -102,9 +103,9 @@ int pcmEncoding(AVCodecID id) {
         case AV_CODEC_ID_PCM_S16BE:
         case AV_CODEC_ID_PCM_S16LE: return 2;
         case AV_CODEC_ID_PCM_S24BE:
-        case AV_CODEC_ID_PCM_S24LE: return 0x20000000;
+        case AV_CODEC_ID_PCM_S24LE: return 21;
         case AV_CODEC_ID_PCM_S32BE:
-        case AV_CODEC_ID_PCM_S32LE: return 0x30000000;
+        case AV_CODEC_ID_PCM_S32LE: return 22;
         case AV_CODEC_ID_PCM_F32BE:
         case AV_CODEC_ID_PCM_F32LE: return 4;
         default: return -1;
