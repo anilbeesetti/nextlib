@@ -73,7 +73,12 @@ downloadSource() (
   [[ ! -d "$destination" ]] || exit 0
   staging=$(mktemp -d "$SOURCES_DIR/.download.XXXXXX")
   trap 'rm -rf "$staging"' EXIT
-  curl --fail --location --retry 3 --retry-all-errors "$1" -o "$staging/source.tar"
+  curl_options=(--fail --location --connect-timeout 15 --retry 3 --retry-all-errors)
+  curl "${curl_options[@]}" "$1" -o "$staging/source.tar" || {
+    status=$?
+    [[ -n "${3:-}" ]] || exit "$status"
+    curl "${curl_options[@]}" "$3" -o "$staging/source.tar"
+  }
   tar -xf "$staging/source.tar" -C "$staging"
   mv "$staging/$(basename "$destination")" "$destination"
 )
@@ -281,7 +286,10 @@ if [[ ! -d "$DAV1D_DIR" ]]; then
 fi
 
 downloadSource "https://github.com/libass/libass/releases/download/$LIBASS_VERSION/libass-$LIBASS_VERSION.tar.xz" "$SOURCES_DIR/libass-$LIBASS_VERSION"
-downloadSource "https://download.savannah.gnu.org/releases/freetype/freetype-$FREETYPE_VERSION.tar.xz" "$SOURCES_DIR/freetype-$FREETYPE_VERSION"
+downloadSource \
+  "https://downloads.sourceforge.net/project/freetype/freetype2/$FREETYPE_VERSION/freetype-$FREETYPE_VERSION.tar.xz" \
+  "$SOURCES_DIR/freetype-$FREETYPE_VERSION" \
+  "https://download.savannah.gnu.org/releases/freetype/freetype-$FREETYPE_VERSION.tar.xz"
 downloadSource "https://github.com/fribidi/fribidi/releases/download/v$FRIBIDI_VERSION/fribidi-$FRIBIDI_VERSION.tar.xz" "$SOURCES_DIR/fribidi-$FRIBIDI_VERSION"
 downloadSource "https://github.com/harfbuzz/harfbuzz/releases/download/$HARFBUZZ_VERSION/harfbuzz-$HARFBUZZ_VERSION.tar.xz" "$SOURCES_DIR/harfbuzz-$HARFBUZZ_VERSION"
 downloadSource "https://www.freedesktop.org/software/fontconfig/release/fontconfig-$FONTCONFIG_VERSION.tar.xz" "$SOURCES_DIR/fontconfig-$FONTCONFIG_VERSION"
