@@ -35,6 +35,14 @@ class FfmpegMediaSourceFactory(private val dataSources: DataSource.Factory) {
         item: MediaItem,
         subtitleRenderingMode: SubtitleRenderingMode,
         sidecarSubtitleParserFactory: SubtitleParser.Factory,
+    ): MediaSource = createMediaSource(item, subtitleRenderingMode, sidecarSubtitleParserFactory, null)
+
+    /** [transformAssSidecar] can normalize external ASS scripts selected for native rendering. */
+    fun createMediaSource(
+        item: MediaItem,
+        subtitleRenderingMode: SubtitleRenderingMode,
+        sidecarSubtitleParserFactory: SubtitleParser.Factory,
+        transformAssSidecar: ((ByteArray) -> ByteArray)?,
     ): MediaSource {
         require(item.localConfiguration?.drmConfiguration == null) { "FFmpeg extraction does not support DRM" }
         // Media3 1.11 creates the period's DataSource immediately before its extractor, on one thread.
@@ -60,7 +68,7 @@ class FfmpegMediaSourceFactory(private val dataSources: DataSource.Factory) {
                 val extractor = if (subtitleRenderingMode == SubtitleRenderingMode.FFMPEG &&
                     format.sampleMimeType == MimeTypes.TEXT_SSA
                 ) {
-                    AssFileExtractor(format)
+                    AssFileExtractor(format, transformAssSidecar)
                 } else {
                     SubtitleExtractor(sidecarSubtitleParserFactory.create(format), format)
                 }
