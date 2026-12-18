@@ -35,11 +35,18 @@ import java.io.IOException
  * caching and URI support. Call this after configuring the [DefaultMediaSourceFactory].
  */
 @UnstableApi
-fun DefaultMediaSourceFactory.withFfmpegSubtitles(dataSourceFactory: DataSource.Factory): MediaSource.Factory {
-    val parsers = DefaultSubtitleParserFactory()
-    setSubtitleParserFactory(object : SubtitleParser.Factory by parsers {
+fun DefaultMediaSourceFactory.withFfmpegSubtitles(dataSourceFactory: DataSource.Factory): MediaSource.Factory =
+    withFfmpegSubtitles(dataSourceFactory, DefaultSubtitleParserFactory())
+
+/** Uses [subtitleParserFactory] for formats that are decoded by Media3. */
+@UnstableApi
+fun DefaultMediaSourceFactory.withFfmpegSubtitles(
+    dataSourceFactory: DataSource.Factory,
+    subtitleParserFactory: SubtitleParser.Factory,
+): MediaSource.Factory {
+    setSubtitleParserFactory(object : SubtitleParser.Factory by subtitleParserFactory {
         override fun supportsFormat(format: Format): Boolean =
-            !usesNativeSubtitles(format.sampleMimeType) && parsers.supportsFormat(format)
+            !usesNativeSubtitles(format.sampleMimeType) && subtitleParserFactory.supportsFormat(format)
     })
     return FfmpegSubtitleSourceFactory(this, dataSourceFactory)
 }

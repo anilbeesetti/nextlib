@@ -10,6 +10,7 @@ import androidx.media3.exoplayer.source.ClippingMediaSource
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.text.SubtitleExtractor
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
+import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
@@ -26,7 +27,15 @@ class FfmpegMediaSourceFactory(private val dataSources: DataSource.Factory) {
         createMediaSource(item, SubtitleRenderingMode.FFMPEG)
 
     /** Applies [subtitleRenderingMode] to embedded and sidecar subtitles in this source. */
-    fun createMediaSource(item: MediaItem, subtitleRenderingMode: SubtitleRenderingMode): MediaSource {
+    fun createMediaSource(item: MediaItem, subtitleRenderingMode: SubtitleRenderingMode): MediaSource =
+        createMediaSource(item, subtitleRenderingMode, DefaultSubtitleParserFactory())
+
+    /** Supplies Media3 parsers for sidecars. Embedded tracks and native ASS keep their own readers. */
+    fun createMediaSource(
+        item: MediaItem,
+        subtitleRenderingMode: SubtitleRenderingMode,
+        sidecarSubtitleParserFactory: SubtitleParser.Factory,
+    ): MediaSource {
         require(item.localConfiguration?.drmConfiguration == null) { "FFmpeg extraction does not support DRM" }
         // Media3 1.11 creates the period's DataSource immediately before its extractor, on one thread.
         val pending = ThreadLocal<ReopeningDataSource>()
@@ -43,7 +52,6 @@ class FfmpegMediaSourceFactory(private val dataSources: DataSource.Factory) {
             FfmpegProgressiveMediaExtractor(source, subtitleRenderingMode)
         }).createMediaSource(primary)
         val sources = mutableListOf<MediaSource>(video)
-        val parsers = DefaultSubtitleParserFactory()
         for (subtitle in subtitles) {
             val format = Format.Builder().setId(subtitle.id).setSampleMimeType(subtitle.mimeType)
                 .setLanguage(subtitle.language).setLabel(subtitle.label).setSelectionFlags(subtitle.selectionFlags)
@@ -54,7 +62,7 @@ class FfmpegMediaSourceFactory(private val dataSources: DataSource.Factory) {
                 ) {
                     AssFileExtractor(format)
                 } else {
-                    SubtitleExtractor(parsers.create(format), format)
+                    SubtitleExtractor(sidecarSubtitleParserFactory.create(format), format)
                 }
                 arrayOf(extractor)
             }
