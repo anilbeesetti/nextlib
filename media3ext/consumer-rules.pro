@@ -15,9 +15,9 @@
 -keepclassmembers class io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegProgressiveMediaExtractor {
     private int readInput(byte[], int);
     private long seekInput(long);
-    private void onSample(int, long, long, int, byte[]);
+  private void onSample(int, long, long, int, byte[], byte[]);
     private void onTrack(int, java.lang.String, int, int, int, int, int, int, int, int, byte[], java.lang.String);
-    private void onVideoFormat(int, int, float, int, int, int, byte[]);
+    private void onVideoFormat(int, int, float, int, int, int, int, int, byte[]);
     private void onTracksEnded(long, boolean);
     private void onFont(byte[]);
 }

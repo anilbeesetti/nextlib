@@ -119,6 +119,37 @@ with tempfile.TemporaryDirectory(prefix='nextlib setup ') as temp:
             server.shutdown()
             worker.join()
 
+    # A failed FreeType download can use the alternate release host.
+    freetype = ffmpeg / 'sources/freetype-2.14.1'
+    freetype_archive = root / 'freetype.tar.xz'
+    with tarfile.open(freetype_archive, 'w:xz') as tar:
+        tar.add(freetype, arcname=freetype.name)
+    shutil.rmtree(freetype)
+    log.unlink()
+    executable(root / 'bin/curl', '''
+printf '%s\n' "${@: -3:1}" >> "$CLI_LOG"
+case "${@: -3:1}" in
+  https://downloads.sourceforge.net/*) exit 28 ;;
+  https://download.savannah.gnu.org/*)
+    [[ "$MIRROR_AVAILABLE" == 1 ]] || exit 22
+    cp "$FREETYPE_ARCHIVE" "${@: -1}"
+    ;;
+  *) exit 99 ;;
+esac
+''')
+    env.update(FREETYPE_ARCHIVE=str(freetype_archive), MIRROR_AVAILABLE='0')
+    result = run()
+    assert result.returncode == 22 and not freetype.exists(), result
+    assert not list((ffmpeg / 'sources').glob('.download.*'))
+    env['MIRROR_AVAILABLE'] = '1'
+    result = run()
+    assert result.returncode == 42 and freetype.is_dir(), result
+    assert not list((ffmpeg / 'sources').glob('.download.*'))
+    assert log.read_text().splitlines() == [
+        'https://downloads.sourceforge.net/project/freetype/freetype2/2.14.1/freetype-2.14.1.tar.xz',
+        'https://download.savannah.gnu.org/releases/freetype/freetype-2.14.1.tar.xz',
+    ] * 2
+
     # Exercise dav1d's cross-build and FFmpeg's target-only dependency discovery.
     executable(cmake, 'exit 0\n')
     executable(root / 'bin/make', 'exit 0\n')

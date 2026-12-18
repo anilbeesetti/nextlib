@@ -11,6 +11,7 @@ extern "C" {
 #include <libavutil/avutil.h>
 #include <libavutil/display.h>
 #include <libavutil/dovi_meta.h>
+#include <libavutil/hdr_dynamic_metadata.h>
 #include <libavutil/intreadwrite.h>
 #include <libavutil/mastering_display_metadata.h>
 }
@@ -95,8 +96,54 @@ int64_t seekInput(void *opaque, int64_t offset, int whence) {
     return env->ExceptionCheck() ? AVERROR_EXTERNAL : result;
 }
 
+// These values are Media3's C.ENCODING_PCM_* constants.
+int pcmEncoding(AVCodecID id) {
+    switch (id) {
+        case AV_CODEC_ID_PCM_S8:
+        case AV_CODEC_ID_PCM_U8: return 3;
+        case AV_CODEC_ID_PCM_S16BE:
+        case AV_CODEC_ID_PCM_S16LE: return 2;
+        case AV_CODEC_ID_PCM_S24BE:
+        case AV_CODEC_ID_PCM_S24LE: return 21;
+        case AV_CODEC_ID_PCM_S32BE:
+        case AV_CODEC_ID_PCM_S32LE: return 22;
+        case AV_CODEC_ID_PCM_F32BE:
+        case AV_CODEC_ID_PCM_F32LE: return 4;
+        default: return -1;
+    }
+}
+
+// Media3 expects unsigned 8-bit PCM and little-endian multibyte samples.
+int normalizePcmPacket(AVPacket *packet, const AVCodecParameters *params) {
+    int sampleSize;
+    switch (params->codec_id) {
+        case AV_CODEC_ID_PCM_S8: sampleSize = 1; break;
+        case AV_CODEC_ID_PCM_S16BE: sampleSize = 2; break;
+        case AV_CODEC_ID_PCM_S24BE: sampleSize = 3; break;
+        case AV_CODEC_ID_PCM_S32BE:
+        case AV_CODEC_ID_PCM_F32BE: sampleSize = 4; break;
+        default: return 0;
+    }
+    int channels = params->ch_layout.nb_channels;
+    if (channels <= 0 || packet->size % sampleSize || (packet->size / sampleSize) % channels) {
+        return AVERROR_INVALIDDATA;
+    }
+    int result = av_packet_make_writable(packet);
+    if (result < 0) return result;
+    for (int offset = 0; offset < packet->size; offset += sampleSize) {
+        uint8_t *sample = packet->data + offset;
+        if (sampleSize == 1) {
+            *sample ^= 0x80;
+        } else {
+            std::reverse(sample, sample + sampleSize);
+        }
+    }
+    return 0;
+}
+
 const char *mime(AVCodecID id) {
     switch (id) {
+        case AV_CODEC_ID_H263: return "video/3gpp";
         case AV_CODEC_ID_H264: return "video/avc";
         case AV_CODEC_ID_HEVC: return "video/hevc";
         case AV_CODEC_ID_MPEG1VIDEO: return "video/mpeg";
@@ -122,11 +169,6 @@ const char *mime(AVCodecID id) {
         case AV_CODEC_ID_AMR_WB: return "audio/amr-wb";
         case AV_CODEC_ID_PCM_MULAW: return "audio/g711-mlaw";
         case AV_CODEC_ID_PCM_ALAW: return "audio/g711-alaw";
-        case AV_CODEC_ID_PCM_U8:
-        case AV_CODEC_ID_PCM_S16LE:
-        case AV_CODEC_ID_PCM_S24LE:
-        case AV_CODEC_ID_PCM_S32LE:
-        case AV_CODEC_ID_PCM_F32LE: return "audio/raw";
         case AV_CODEC_ID_AC3: return "audio/ac3";
         case AV_CODEC_ID_EAC3: return "audio/eac3";
         case AV_CODEC_ID_DTS: return "audio/vnd.dts";
@@ -136,7 +178,7 @@ const char *mime(AVCodecID id) {
         case AV_CODEC_ID_HDMV_PGS_SUBTITLE: return "application/pgs";
         case AV_CODEC_ID_DVD_SUBTITLE: return "application/vobsub";
         case AV_CODEC_ID_DVB_SUBTITLE: return "application/dvbsubs";
-        default: return nullptr;
+        default: return pcmEncoding(id) != -1 ? "audio/raw" : nullptr;
     }
 }
 
@@ -144,14 +186,70 @@ const AVPacketSideData *sideData(const AVCodecParameters *params, AVPacketSideDa
     return av_packet_side_data_get(params->coded_side_data, params->nb_coded_side_data, type);
 }
 
-bool hasHdr10DolbyVisionBaseLayer(const AVCodecParameters *params, const AVPacketSideData *side) {
-    if (!side || side->size < sizeof(AVDOVIDecoderConfigurationRecord) ||
-        params->codec_id != AV_CODEC_ID_HEVC || params->color_primaries != AVCOL_PRI_BT2020 ||
-        params->color_range != AVCOL_RANGE_MPEG || params->color_trc != AVCOL_TRC_SMPTE2084) {
+bool canExtractHdr10(const AVCodecParameters *params, const AVPacketSideData *dolbyVision) {
+    if (params->color_primaries != AVCOL_PRI_BT2020 || params->color_trc != AVCOL_TRC_SMPTE2084) {
         return false;
     }
-    const auto *config = reinterpret_cast<const AVDOVIDecoderConfigurationRecord *>(side->data);
-    return config->dv_profile == 7 && config->bl_present_flag && config->dv_bl_signal_compatibility_id == 6;
+    if (params->codec_id == AV_CODEC_ID_VP9) {
+        return !dolbyVision && params->profile == AV_PROFILE_VP9_2 &&
+            params->format == AV_PIX_FMT_YUV420P10LE && params->color_range == AVCOL_RANGE_MPEG &&
+            params->color_space == AVCOL_SPC_BT2020_NCL;
+    }
+    if (params->codec_id == AV_CODEC_ID_AV1) {
+        if (params->profile != AV_PROFILE_AV1_MAIN || params->format != AV_PIX_FMT_YUV420P10LE ||
+            params->color_range != AVCOL_RANGE_MPEG || params->color_space != AVCOL_SPC_BT2020_NCL) {
+            return false;
+        }
+        if (!dolbyVision) return true;
+        if (dolbyVision->size < sizeof(AVDOVIDecoderConfigurationRecord)) return false;
+        const auto *config = reinterpret_cast<const AVDOVIDecoderConfigurationRecord *>(dolbyVision->data);
+        // Profile 10 carries AV1. Compatibility ID 1 identifies its HDR10 base layer.
+        return config->dv_profile == 10 && config->dv_bl_signal_compatibility_id == 1 &&
+            config->bl_present_flag && !config->el_present_flag;
+    }
+    if (params->codec_id != AV_CODEC_ID_HEVC) return false;
+    if (!dolbyVision) {
+        return params->profile == AV_PROFILE_HEVC_MAIN_10 &&
+            (params->color_range == AVCOL_RANGE_MPEG || params->color_range == AVCOL_RANGE_JPEG);
+    }
+    if (params->color_range != AVCOL_RANGE_MPEG ||
+        dolbyVision->size < sizeof(AVDOVIDecoderConfigurationRecord)) return false;
+    const auto *config = reinterpret_cast<const AVDOVIDecoderConfigurationRecord *>(dolbyVision->data);
+    if (!config->bl_present_flag) return false;
+    return (config->dv_profile == 7 && config->dv_bl_signal_compatibility_id == 6) ||
+        (config->dv_profile == 8 && config->dv_bl_signal_compatibility_id == 1 &&
+         !config->el_present_flag && params->profile == AV_PROFILE_HEVC_MAIN_10);
+}
+
+const AVDOVIDecoderConfigurationRecord *supportedDolbyVisionConfig(
+        const AVCodecParameters *params, const AVPacketSideData *dolbyVision, bool isMpegTs) {
+    if (!dolbyVision || dolbyVision->size < sizeof(AVDOVIDecoderConfigurationRecord) ||
+        params->codec_id != AV_CODEC_ID_HEVC || params->profile != AV_PROFILE_HEVC_MAIN_10) {
+        return nullptr;
+    }
+    const auto *config = reinterpret_cast<const AVDOVIDecoderConfigurationRecord *>(dolbyVision->data);
+    if (!config->bl_present_flag || !config->rpu_present_flag ||
+        config->dv_level < 1 || config->dv_level > 13) {
+        return nullptr;
+    }
+    if (config->dv_profile == 8 && config->dv_bl_signal_compatibility_id == 4 &&
+        !config->el_present_flag && params->color_primaries == AVCOL_PRI_BT2020 &&
+        params->color_trc == AVCOL_TRC_ARIB_STD_B67 &&
+        (params->color_range == AVCOL_RANGE_MPEG || params->color_range == AVCOL_RANGE_JPEG)) {
+        return config;
+    }
+
+    // FFmpeg reports CCID 0 when an old four-byte TS descriptor omits the CCID.
+    const bool legacyTs = isMpegTs && config->dv_version_major == 1 &&
+        config->dv_version_minor == 0 && config->dv_bl_signal_compatibility_id == 0 &&
+        params->color_primaries == AVCOL_PRI_UNSPECIFIED && params->color_trc == AVCOL_TRC_UNSPECIFIED;
+    if (config->dv_profile == 4 && config->el_present_flag && params->color_range == AVCOL_RANGE_MPEG &&
+        (params->color_primaries == AVCOL_PRI_UNSPECIFIED || params->color_primaries == AVCOL_PRI_BT709) &&
+        (params->color_trc == AVCOL_TRC_UNSPECIFIED || params->color_trc == AVCOL_TRC_BT709) &&
+        (config->dv_bl_signal_compatibility_id == 2 || legacyTs)) {
+        return config;
+    }
+    return nullptr;
 }
 
 jbyteArray hdrStaticInfo(JNIEnv *env, const AVCodecParameters *params) {
@@ -185,6 +283,73 @@ jbyteArray hdrStaticInfo(JNIEnv *env, const AVCodecParameters *params) {
     if (data) env->SetByteArrayRegion(data, 0, sizeof(bytes), reinterpret_cast<const jbyte *>(bytes));
     return data;
 }
+
+jbyteArray hdr10PlusInfo(JNIEnv *env, const AVPacket *packet) {
+    size_t sideSize = 0;
+    const auto *side = av_packet_get_side_data(packet, AV_PKT_DATA_DYNAMIC_HDR10_PLUS, &sideSize);
+    if (!side || sideSize < sizeof(AVDynamicHDRPlus)) return nullptr;
+
+    // FFmpeg serializes from application_version onward. MediaCodec needs the full T.35 payload.
+    constexpr uint8_t header[] = {0xb5, 0x00, 0x3c, 0x00, 0x01, 0x04};
+    uint8_t buffer[sizeof(header) + AV_HDR_PLUS_MAX_PAYLOAD_SIZE];
+    std::memcpy(buffer, header, sizeof(header));
+    uint8_t *payload = buffer + sizeof(header);
+    size_t size = AV_HDR_PLUS_MAX_PAYLOAD_SIZE;
+    if (av_dynamic_hdr_plus_to_t35(reinterpret_cast<const AVDynamicHDRPlus *>(side),
+                                 &payload, &size) < 0) return nullptr;
+
+    const auto length = static_cast<jsize>(sizeof(header) + size);
+    jbyteArray data = env->NewByteArray(length);
+    if (data) env->SetByteArrayRegion(data, 0, length, reinterpret_cast<const jbyte *>(buffer));
+    return data;
+}
+
+int seekMpegTsVideo(Demuxer *d, int streamIndex, int64_t timeUs) {
+    AVRational timeBase = d->format->streams[streamIndex]->time_base;
+    int64_t timestamp = av_rescale_q(av_sat_add64(timeUs, d->startUs), AV_TIME_BASE_Q, timeBase);
+
+    // The TS demuxer's timestamp index can point into a GOP. Locate a real keyframe
+    // before the target so Media3 can decode the intervening frames as preroll.
+    constexpr int64_t lookbackSeconds[] = {2, 6, 14};
+    constexpr int maxScanPackets = 4096;
+    constexpr int64_t maxScanBytes = 64 * 1024 * 1024;
+    for (auto seconds : lookbackSeconds) {
+        int64_t probeUs = std::max<int64_t>(0, timeUs - seconds * AV_TIME_BASE);
+        bool fromStart = probeUs == 0;
+        int64_t probeTimestamp = av_rescale_q(av_sat_add64(probeUs, d->startUs), AV_TIME_BASE_Q, timeBase);
+        int result = fromStart ? av_seek_frame(d->format, streamIndex, 0, AVSEEK_FLAG_BYTE)
+            : av_seek_frame(d->format, streamIndex, probeTimestamp, AVSEEK_FLAG_BACKWARD);
+        if (d->env->ExceptionCheck()) return AVERROR_EXTERNAL;
+        if (result < 0) continue;
+
+        int64_t keyPosition = -1;
+        int64_t scannedBytes = 0;
+        for (int i = 0; i < maxScanPackets && scannedBytes < maxScanBytes; i++) {
+            av_packet_unref(d->packet);
+            result = av_read_frame(d->format, d->packet);
+            if (d->env->ExceptionCheck()) return AVERROR_EXTERNAL;
+            if (result == AVERROR_EOF) break;
+            if (result < 0) return result;
+            const AVPacket *packet = d->packet;
+            scannedBytes += packet->size;
+            if (packet->stream_index != streamIndex) continue;
+
+            int64_t pts = packet->pts == AV_NOPTS_VALUE ? packet->dts : packet->pts;
+            if ((packet->flags & (AV_PKT_FLAG_KEY | AV_PKT_FLAG_CORRUPT)) == AV_PKT_FLAG_KEY &&
+                packet->pos >= 0 && pts != AV_NOPTS_VALUE && pts <= timestamp) {
+                keyPosition = packet->pos;
+            }
+            int64_t dts = packet->dts == AV_NOPTS_VALUE ? pts : packet->dts;
+            if (dts != AV_NOPTS_VALUE && dts > timestamp) break;
+        }
+        av_packet_unref(d->packet);
+        if (keyPosition >= 0 || fromStart) {
+            return av_seek_frame(d->format, streamIndex, std::max<int64_t>(0, keyPosition), AVSEEK_FLAG_BYTE);
+        }
+    }
+
+    return av_seek_frame(d->format, streamIndex, timestamp, AVSEEK_FLAG_BACKWARD);
+}
 }
 
 extern "C" JNIEXPORT jlong JNICALL
@@ -196,9 +361,9 @@ Java_io_github_anilbeesetti_nextlib_media3ext_ffdecoder_FfmpegProgressiveMediaEx
     jclass cls = env->GetObjectClass(owner);
     d->readInput = env->GetMethodID(cls, "readInput", "([BI)I");
     d->seekInput = env->GetMethodID(cls, "seekInput", "(J)J");
-    d->sample = env->GetMethodID(cls, "onSample", "(IJJI[B)V");
+    d->sample = env->GetMethodID(cls, "onSample", "(IJJI[B[B)V");
     jmethodID track = env->GetMethodID(cls, "onTrack", "(ILjava/lang/String;IIIIIIII[BLjava/lang/String;)V");
-    jmethodID videoFormat = env->GetMethodID(cls, "onVideoFormat", "(IIFIII[B)V");
+    jmethodID videoFormat = env->GetMethodID(cls, "onVideoFormat", "(IIFIIIII[B)V");
     jmethodID ended = env->GetMethodID(cls, "onTracksEnded", "(JZ)V");
     env->DeleteLocalRef(cls);
     if (env->ExceptionCheck()) { delete d; return 0; }
@@ -217,7 +382,7 @@ Java_io_github_anilbeesetti_nextlib_media3ext_ffdecoder_FfmpegProgressiveMediaEx
     d->format->max_streams = 128;
     AVDictionary *options = nullptr;
     // Only self-contained containers; no playlists or demuxer-created external network/file reads.
-    av_dict_set(&options, "format_whitelist", "mov,matroska,webm,mpeg,mpegts,avi,asf,flv,ogg,wav,mp3,aac,flac,h264,hevc", 0);
+    av_dict_set(&options, "format_whitelist", "mov,matroska,webm,mpeg,mpegts,avi,asf,flv,ogg,wav,aiff,au,mp3,aac,flac,h264,hevc,ivf", 0);
     av_dict_set(&options, "protocol_whitelist", "none", 0);
     int result = avformat_open_input(&d->format, nullptr, nullptr, &options);
     av_dict_free(&options);
@@ -243,13 +408,15 @@ Java_io_github_anilbeesetti_nextlib_media3ext_ffdecoder_FfmpegProgressiveMediaEx
     }
     d->supported.resize(d->format->nb_streams, false);
     d->trueHdClocks.resize(d->format->nb_streams);
+    const bool isMpegTs = std::strcmp(d->format->iformat->name, "mpegts") == 0;
     for (unsigned i = 0; i < d->format->nb_streams && !env->ExceptionCheck(); i++) {
         AVStream *stream = d->format->streams[i];
         AVCodecParameters *p = stream->codecpar;
         if (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) continue;
         const auto *dolbyVision = sideData(p, AV_PKT_DATA_DOVI_CONF);
-        const bool hdr10BaseLayer = hasHdr10DolbyVisionBaseLayer(p, dolbyVision);
-        if (!hdr10BaseLayer && (dolbyVision || p->color_trc == AVCOL_TRC_SMPTE2084 ||
+        const bool hdr10 = canExtractHdr10(p, dolbyVision);
+        const auto *dolbyVisionConfig = supportedDolbyVisionConfig(p, dolbyVision, isMpegTs);
+        if (!hdr10 && !dolbyVisionConfig && (dolbyVision || p->color_trc == AVCOL_TRC_SMPTE2084 ||
             p->color_trc == AVCOL_TRC_ARIB_STD_B67 || sideData(p, AV_PKT_DATA_MASTERING_DISPLAY_METADATA))) {
             fail(env, "HDR metadata is not supported by FFmpeg extraction; use HW"); break;
         }
@@ -276,17 +443,8 @@ Java_io_github_anilbeesetti_nextlib_media3ext_ffdecoder_FfmpegProgressiveMediaEx
             }
         }
         jstring lang = validLanguage ? env->NewStringUTF(language->value) : nullptr;
-        int pcm = -1;
-        switch (p->codec_id) {
-            case AV_CODEC_ID_PCM_U8: pcm = 3; break;
-            case AV_CODEC_ID_PCM_S16LE: pcm = 2; break;
-            case AV_CODEC_ID_PCM_S24LE: pcm = 0x20000000; break;
-            case AV_CODEC_ID_PCM_S32LE: pcm = 0x30000000; break;
-            case AV_CODEC_ID_PCM_F32LE: pcm = 4; break;
-            default: break;
-        }
         env->CallVoidMethod(owner, track, static_cast<jint>(i), jmime, p->width, p->height,
-                            p->ch_layout.nb_channels, p->sample_rate, pcm,
+                            p->ch_layout.nb_channels, p->sample_rate, pcmEncoding(p->codec_id),
                             ((stream->disposition & AV_DISPOSITION_DEFAULT) ? 1 : 0) |
                             ((stream->disposition & AV_DISPOSITION_FORCED) ? 2 : 0),
                             p->bit_rate > 0 && p->bit_rate <= INT32_MAX ? static_cast<jint>(p->bit_rate) : -1,
@@ -299,10 +457,13 @@ Java_io_github_anilbeesetti_nextlib_media3ext_ffdecoder_FfmpegProgressiveMediaEx
             int rotation = std::isfinite(degrees) ? (static_cast<int>(std::round(degrees)) % 360 + 360) % 360 : 0;
             float ratio = p->sample_aspect_ratio.num > 0 && p->sample_aspect_ratio.den > 0
                 ? static_cast<float>(av_q2d(p->sample_aspect_ratio)) : 0;
-            jbyteArray hdr = hdr10BaseLayer ? hdrStaticInfo(env, p) : nullptr;
+            // Preserve static HDR signaling from the container even when samples carry metadata.
+            jbyteArray hdr = hdr10 ? hdrStaticInfo(env, p) : nullptr;
             if (!env->ExceptionCheck()) {
                 env->CallVoidMethod(owner, videoFormat, static_cast<jint>(i), rotation, ratio,
-                                   p->color_primaries, p->color_range, p->color_trc, hdr);
+                                   p->color_primaries, p->color_range, p->color_trc,
+                                   dolbyVisionConfig ? dolbyVisionConfig->dv_profile : 0,
+                                   dolbyVisionConfig ? dolbyVisionConfig->dv_level : 0, hdr);
             }
             if (hdr) env->DeleteLocalRef(hdr);
         }
@@ -346,12 +507,20 @@ Java_io_github_anilbeesetti_nextlib_media3ext_ffdecoder_FfmpegProgressiveMediaEx
         timeUs = d->trueHdClocks[p->stream_index].timestamp(pts, stream->time_base, stream->codecpar->sample_rate);
     }
     if (timeUs == AV_NOPTS_VALUE) return true;
+    result = normalizePcmPacket(p, stream->codecpar);
+    if (result < 0) { fail(env, "Cannot normalize PCM packet", result); return false; }
     jbyteArray bytes = env->NewByteArray(p->size);
     if (!bytes) return false;
     env->SetByteArrayRegion(bytes, 0, p->size, reinterpret_cast<jbyte *>(p->data));
     int64_t durationUs = av_rescale_q(p->duration, stream->time_base, AV_TIME_BASE_Q);
-    env->CallVoidMethod(d->owner, d->sample, p->stream_index, static_cast<jlong>(av_sat_sub64(timeUs, d->startUs)), static_cast<jlong>(durationUs),
-                       (p->flags & AV_PKT_FLAG_KEY) ? 1 : 0, bytes);
+    // VP9 carries HDR10+ in WebM block additions. HEVC and AV1 carry it in the bitstream.
+    jbyteArray hdr10Plus = !env->ExceptionCheck() && stream->codecpar->codec_id == AV_CODEC_ID_VP9
+        ? hdr10PlusInfo(env, p) : nullptr;
+    if (!env->ExceptionCheck()) {
+        env->CallVoidMethod(d->owner, d->sample, p->stream_index, static_cast<jlong>(av_sat_sub64(timeUs, d->startUs)), static_cast<jlong>(durationUs),
+                           (p->flags & AV_PKT_FLAG_KEY) ? 1 : 0, bytes, hdr10Plus);
+    }
+    if (hdr10Plus) env->DeleteLocalRef(hdr10Plus);
     env->DeleteLocalRef(bytes);
     return !env->ExceptionCheck();
 }
@@ -369,9 +538,12 @@ Java_io_github_anilbeesetti_nextlib_media3ext_ffdecoder_FfmpegProgressiveMediaEx
         if (streamIndex < 0 && type == AVMEDIA_TYPE_AUDIO) streamIndex = static_cast<int>(i);
     }
     if (streamIndex < 0) { fail(env, "No seekable media track"); return; }
-    int64_t timestamp = av_rescale_q(timeUs + d->startUs, AV_TIME_BASE_Q,
-                                    d->format->streams[streamIndex]->time_base);
-    int result = av_seek_frame(d->format, streamIndex, timestamp, AVSEEK_FLAG_BACKWARD);
+    const auto *stream = d->format->streams[streamIndex];
+    int64_t timestamp = av_rescale_q(av_sat_add64(timeUs, d->startUs), AV_TIME_BASE_Q, stream->time_base);
+    int result = stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+        std::strcmp(d->format->iformat->name, "mpegts") == 0
+        ? seekMpegTsVideo(d, streamIndex, timeUs)
+        : av_seek_frame(d->format, streamIndex, timestamp, AVSEEK_FLAG_BACKWARD);
     if (result < 0) fail(env, "Cannot seek FFmpeg container", result);
     else std::fill(d->trueHdClocks.begin(), d->trueHdClocks.end(), TrueHdClock{});
 }

@@ -22,6 +22,8 @@ import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.text.SubtitleTranscodingExtractorOutput
 import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
+import androidx.media3.extractor.ts.AdtsReader
+import androidx.media3.extractor.ts.TsPayloadReader.TrackIdGenerator
 import androidx.media3.common.Metadata
 import androidx.media3.container.OpusUtil
 import androidx.media3.extractor.metadata.id3.BinaryFrame
@@ -41,6 +43,7 @@ internal class FfmpegProgressiveMediaExtractor(
     private val formats = mutableMapOf<Int, Format>()
     private val nalLengths = mutableMapOf<Int, Int>()
     private val mimes = mutableMapOf<Int, String>()
+    private val adtsReaders = mutableMapOf<Int, AdtsReader>()
     private val fonts = mutableListOf<ByteArray>()
     private var handle = 0L
     private var started = false
@@ -73,6 +76,7 @@ internal class FfmpegProgressiveMediaExtractor(
         return try {
             pendingSeekUs?.let {
                 output.resetSubtitleParsers()
+                adtsReaders.values.forEach(AdtsReader::seek)
                 nativeSeek(handle, it)
                 pendingSeekUs = null
             }
@@ -90,6 +94,7 @@ internal class FfmpegProgressiveMediaExtractor(
     override fun release() {
         if (handle != 0L) { nativeRelease(handle); handle = 0L }
         tracks.clear(); formats.clear(); fonts.clear(); mimes.clear(); nalLengths.clear()
+        adtsReaders.clear()
         started = false
         pendingSeekUs = null
     }
@@ -105,6 +110,10 @@ internal class FfmpegProgressiveMediaExtractor(
     }
 
     private fun onTrack(index: Int, mime: String, width: Int, height: Int, channels: Int, sampleRate: Int, pcmEncoding: Int, selectionFlags: Int, bitRate: Int, blockAlign: Int, extra: ByteArray, language: String?) {
+        if (mime == MimeTypes.AUDIO_AAC && extra.isEmpty()) {
+            addAdtsTrack(index, selectionFlags, bitRate, language)
+            return
+        }
         if (subtitleRenderingMode == SubtitleRenderingMode.MEDIA3) {
             // These parsers require initialization data, which some containers omit.
             when (mime) {
@@ -170,9 +179,42 @@ internal class FfmpegProgressiveMediaExtractor(
         tracks[index] = output.track(index, type).also { it.format(built) }
     }
 
-    private fun onVideoFormat(index: Int, rotation: Int, ratio: Float, primaries: Int, range: Int, transfer: Int, hdrStaticInfo: ByteArray?) {
+    private fun addAdtsTrack(index: Int, selectionFlags: Int, bitRate: Int, language: String?) {
+        // FFmpeg's ADTS packets carry the decoder configuration in their headers.
+        val track = output.track(index, C.TRACK_TYPE_AUDIO)
+        val adtsOutput = object : ExtractorOutput by output {
+            override fun track(id: Int, type: Int): TrackOutput = object : TrackOutput by track {
+                override fun format(format: Format) {
+                    track.format(format.buildUpon()
+                        .setSelectionFlags(selectionFlags)
+                        .setAverageBitrate(bitRate)
+                        .build())
+                }
+            }
+        }
+        adtsReaders[index] = AdtsReader(false, language, 0, MimeTypes.AUDIO_AAC).apply {
+            createTracks(adtsOutput, TrackIdGenerator(index, 1))
+        }
+    }
+
+    private fun onVideoFormat(
+        index: Int,
+        rotation: Int,
+        ratio: Float,
+        primaries: Int,
+        range: Int,
+        transfer: Int,
+        dolbyVisionProfile: Int,
+        dolbyVisionLevel: Int,
+        hdrStaticInfo: ByteArray?,
+    ) {
         val format = checkNotNull(formats[index]).buildUpon().setRotationDegrees(rotation)
         if (ratio > 0) format.setPixelWidthHeightRatio(ratio)
+        if (dolbyVisionProfile > 0) {
+            // Keep the HEVC initialization data for hardware base-layer fallback.
+            format.setSampleMimeType(MimeTypes.VIDEO_DOLBY_VISION)
+                .setCodecs(CodecSpecificDataUtil.buildDolbyVisionCodecString(dolbyVisionProfile, dolbyVisionLevel))
+        }
         format.setColorInfo(ColorInfo.Builder()
             .setColorSpace(ColorInfo.isoColorPrimariesToColorSpace(primaries))
             .setColorRange(when (range) { 1 -> C.COLOR_RANGE_LIMITED; 2 -> C.COLOR_RANGE_FULL; else -> Format.NO_VALUE })
@@ -182,7 +224,9 @@ internal class FfmpegProgressiveMediaExtractor(
     }
 
     private fun onTracksEnded(durationUs: Long, seekable: Boolean) {
-        if (tracks.isEmpty()) throw ParserException.createForUnsupportedContainerFeature("No supported FFmpeg tracks")
+        if (tracks.isEmpty() && adtsReaders.isEmpty()) {
+            throw ParserException.createForUnsupportedContainerFeature("No supported FFmpeg tracks")
+        }
         output.endTracks()
         output.seekMap(object : SeekMap {
             override fun isSeekable() = seekable && durationUs != C.TIME_UNSET
@@ -202,15 +246,35 @@ internal class FfmpegProgressiveMediaExtractor(
         else String.format(Locale.ROOT, "%02d:%02d:%02d,%03d", ms / 3_600_000, ms / 60_000 % 60, ms / 1_000 % 60, ms % 1_000)
     }
 
-    private fun onSample(index: Int, timeUs: Long, durationUs: Long, flags: Int, bytes: ByteArray) {
+    private fun onSample(index: Int, timeUs: Long, durationUs: Long, flags: Int, bytes: ByteArray, hdr10Plus: ByteArray?) {
+        adtsReaders[index]?.let { adts ->
+            adts.packetStarted(timeUs, 0)
+            adts.consume(ParsableByteArray(bytes))
+            return
+        }
         val track = tracks[index] ?: return
         val data = when (mimes[index]) {
             MimeTypes.TEXT_SSA -> ("Dialogue: 0:00:00.00,${subtitleTime(durationUs, true)},".toByteArray() + bytes)
             MimeTypes.APPLICATION_SUBRIP -> "1\n00:00:00,000 --> ${subtitleTime(durationUs, false)}\n${bytes.toString(Charsets.UTF_8)}\n".toByteArray()
             else -> nalLengths[index]?.let { annexB(bytes, it) } ?: bytes
         }
-        track.sampleData(ParsableByteArray(data), data.size)
-        track.sampleMetadata(timeUs, flags, data.size, 0, null)
+        if (hdr10Plus == null) {
+            track.sampleData(ParsableByteArray(data), data.size)
+            track.sampleMetadata(timeUs, flags, data.size, 0, null)
+        } else {
+            // Media3 samples with supplemental data start with a big-endian main-data size.
+            val size = java.nio.ByteBuffer.allocate(Int.SIZE_BYTES).putInt(data.size).array()
+            track.sampleData(ParsableByteArray(size), size.size, TrackOutput.SAMPLE_DATA_PART_SUPPLEMENTAL)
+            track.sampleData(ParsableByteArray(data), data.size)
+            track.sampleData(ParsableByteArray(hdr10Plus), hdr10Plus.size, TrackOutput.SAMPLE_DATA_PART_SUPPLEMENTAL)
+            track.sampleMetadata(
+                timeUs,
+                flags or C.BUFFER_FLAG_HAS_SUPPLEMENTAL_DATA,
+                size.size + data.size + hdr10Plus.size,
+                0,
+                null,
+            )
+        }
     }
 
     private external fun nativeOpen(): Long
