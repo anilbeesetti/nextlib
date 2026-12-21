@@ -4,6 +4,7 @@ import android.os.Looper
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
@@ -25,9 +26,39 @@ class NextTextRenderer(
     private var streamOffsetUs = 0L
     private var lastPositionUs = C.TIME_UNSET
     private var cueStream: ReplayableCueStream? = null
+    private var timeline = Timeline.EMPTY
+    private val period = Timeline.Period()
+    private var periodId: MediaSource.MediaPeriodId? = null
+    private var periodDurationUs = C.TIME_UNSET
+
+    override fun setTimeline(timeline: Timeline) {
+        this.timeline = timeline
+        updatePeriodDuration()
+        delegate.setTimeline(timeline)
+    }
+
+    private fun updatePeriodDuration() {
+        val index = periodId?.let { timeline.getIndexOfPeriod(it.periodUid) } ?: C.INDEX_UNSET
+        periodDurationUs = if (index == C.INDEX_UNSET) C.TIME_UNSET else timeline.getPeriod(index, period).durationUs
+    }
 
     override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
-        val adjustedPositionUs = getOffsetAdjustedPositionUs(positionUs - streamOffsetUs)
+        val mediaPositionUs = positionUs - streamOffsetUs
+        val stream = cueStream
+        if (stream?.hasSidecarTimeline == true && periodDurationUs != C.TIME_UNSET &&
+            mediaPositionUs >= periodDurationUs
+        ) {
+            // Let Media3 see EOS at the video end even when the adjusted subtitle clock lags.
+            if (stream.endSidecar()) {
+                val streamWasFinal = delegate.isCurrentStreamFinal
+                delegate.resetPosition(positionUs, true)
+                if (streamWasFinal) delegate.setCurrentStreamFinal()
+            }
+            if (delegate.isCurrentStreamFinal) delegate.setFinalStreamEndPositionUs(positionUs)
+            delegate.render(positionUs, elapsedRealtimeUs)
+            return
+        }
+        val adjustedPositionUs = getOffsetAdjustedPositionUs(mediaPositionUs)
         if (lastPositionUs != C.TIME_UNSET && adjustedPositionUs < lastPositionUs) {
             cueStream?.let { stream ->
                 stream.rewind(adjustedPositionUs)
@@ -38,6 +69,7 @@ class NextTextRenderer(
             }
         }
         lastPositionUs = adjustedPositionUs
+        cueStream?.setRenderPosition(adjustedPositionUs)
         delegate.render(adjustedPositionUs + streamOffsetUs, elapsedRealtimeUs)
     }
 
@@ -48,6 +80,8 @@ class NextTextRenderer(
         positionUs: Long, joining: Boolean, mayRenderStartOfStream: Boolean, startPositionUs: Long,
         offsetUs: Long, mediaPeriodId: MediaSource.MediaPeriodId) {
         streamOffsetUs = offsetUs
+        periodId = mediaPeriodId
+        updatePeriodDuration()
         lastPositionUs = C.TIME_UNSET
         val rendererStream = wrapCueStream(stream, formats)
         delegate.enable(configuration, formats, rendererStream, positionUs, joining, mayRenderStartOfStream,
@@ -57,6 +91,8 @@ class NextTextRenderer(
     override fun replaceStream(formats: Array<Format>, stream: SampleStream,
         startPositionUs: Long, offsetUs: Long, mediaPeriodId: MediaSource.MediaPeriodId) {
         streamOffsetUs = offsetUs
+        periodId = mediaPeriodId
+        updatePeriodDuration()
         lastPositionUs = C.TIME_UNSET
         delegate.replaceStream(formats, wrapCueStream(stream, formats), startPositionUs, offsetUs, mediaPeriodId)
     }
@@ -78,6 +114,8 @@ class NextTextRenderer(
 
     override fun disable() {
         delegate.disable()
+        periodId = null
+        periodDurationUs = C.TIME_UNSET
         cueStream = null
         lastPositionUs = C.TIME_UNSET
     }

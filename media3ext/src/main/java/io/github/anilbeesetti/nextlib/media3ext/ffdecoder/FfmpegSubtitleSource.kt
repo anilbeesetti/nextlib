@@ -13,6 +13,7 @@ import androidx.media3.exoplayer.source.ClippingMediaSource
 import androidx.media3.exoplayer.source.ForwardingTimeline
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.NextlibSidecarLoading
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.source.WrappingMediaSource
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
@@ -25,6 +26,7 @@ import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.text.SubtitleParser
+import io.github.anilbeesetti.nextlib.media3ext.renderer.SidecarCueTimeline
 import androidx.media3.extractor.text.ssa.SsaParser
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -41,8 +43,13 @@ fun DefaultMediaSourceFactory.withFfmpegSubtitles(dataSourceFactory: DataSource.
         override fun supportsFormat(format: Format): Boolean =
             !usesNativeSubtitles(format.sampleMimeType) && parsers.supportsFormat(format)
     })
-    return FfmpegSubtitleSourceFactory(this, dataSourceFactory)
+    return SidecarMediaSourceFactory(this, dataSourceFactory, useNativeAss = true)
 }
+
+/** Uses Media3 styling and gives supported sidecars an independently seekable cue timeline. */
+@UnstableApi
+fun DefaultMediaSourceFactory.withSeekableSubtitles(dataSourceFactory: DataSource.Factory): MediaSource.Factory =
+    SidecarMediaSourceFactory(this, dataSourceFactory, useNativeAss = false)
 
 @UnstableApi
 internal fun usesNativeSubtitles(mime: String?): Boolean = when (mime) {
@@ -52,9 +59,10 @@ internal fun usesNativeSubtitles(mime: String?): Boolean = when (mime) {
 }
 
 @UnstableApi
-private class FfmpegSubtitleSourceFactory(
+private class SidecarMediaSourceFactory(
     val delegate: DefaultMediaSourceFactory,
     val dataSourceFactory: DataSource.Factory,
+    val useNativeAss: Boolean,
 ) : MediaSource.Factory by delegate {
     private var loadErrorPolicy: LoadErrorHandlingPolicy? = null
 
@@ -69,18 +77,16 @@ private class FfmpegSubtitleSourceFactory(
 
     override fun createMediaSource(mediaItem: MediaItem): MediaSource {
         val subtitles = mediaItem.localConfiguration?.subtitleConfigurations.orEmpty()
-        val native = subtitles.filter { it.mimeType == MimeTypes.TEXT_SSA && usesNativeSubtitles(it.mimeType) }
-        if (native.isEmpty()) return delegate.createMediaSource(mediaItem)
-        val primary = mediaItem.buildUpon().setSubtitleConfigurations(subtitles - native.toSet())
+        val parsers = DefaultSubtitleParserFactory()
+        val supported = subtitles.filter { subtitle ->
+            isNativeAss(subtitle) || parsers.supportsFormat(subtitle.toFormat())
+        }
+        if (supported.isEmpty()) return delegate.createMediaSource(mediaItem)
+        val primary = mediaItem.buildUpon().setSubtitleConfigurations(subtitles - supported.toSet())
             .setClippingConfiguration(MediaItem.ClippingConfiguration.UNSET).build()
         val sources = mutableListOf(delegate.createMediaSource(primary))
-        for (subtitle in native) {
-            val format = Format.Builder().setId(subtitle.id).setSampleMimeType(subtitle.mimeType)
-                .setLanguage(subtitle.language).setLabel(subtitle.label).setSelectionFlags(subtitle.selectionFlags)
-                .setRoleFlags(subtitle.roleFlags).setSubsampleOffsetUs(0).build()
-            val factory = ProgressiveMediaSource.Factory(dataSourceFactory, ExtractorsFactory { arrayOf(AssFileExtractor(format)) })
-            loadErrorPolicy?.let { factory.setLoadErrorHandlingPolicy(it) }
-            sources += factory.createMediaSource(MediaItem.fromUri(subtitle.uri))
+        for (subtitle in supported) {
+            sources += createSidecarSource(subtitle, dataSourceFactory, isNativeAss(subtitle), loadErrorPolicy)
         }
         // Preserve the original sidecar configurations in the public player timeline.
         val merged = MergingMediaSource(*sources.toTypedArray())
@@ -88,6 +94,43 @@ private class FfmpegSubtitleSourceFactory(
             ClippingMediaSource.Builder(merged).setClippingConfiguration(mediaItem.clippingConfiguration).build()
         return source.withPublicMediaItem(mediaItem)
     }
+
+    private fun isNativeAss(subtitle: MediaItem.SubtitleConfiguration): Boolean =
+        useNativeAss && subtitle.mimeType == MimeTypes.TEXT_SSA && usesNativeSubtitles(subtitle.mimeType)
+}
+
+@UnstableApi
+private fun MediaItem.SubtitleConfiguration.toFormat(): Format =
+    Format.Builder().setId(id).setSampleMimeType(mimeType).setLanguage(language)
+        .setLabel(label).setSelectionFlags(selectionFlags).setRoleFlags(roleFlags)
+        .setSubsampleOffsetUs(0).build()
+
+@UnstableApi
+internal fun createSidecarSource(
+    subtitle: MediaItem.SubtitleConfiguration,
+    dataSourceFactory: DataSource.Factory,
+    useNativeAss: Boolean,
+    loadErrorPolicy: LoadErrorHandlingPolicy? = null,
+): MediaSource {
+    val format = subtitle.toFormat()
+    val parsers = DefaultSubtitleParserFactory()
+    val extractors = ExtractorsFactory {
+        arrayOf(
+            if (useNativeAss) AssFileExtractor(format)
+            else SidecarCueTimeline.extractor(parsers.create(format), format),
+        )
+    }
+    val factory = ProgressiveMediaSource.Factory(dataSourceFactory, extractors)
+    if (!useNativeAss) {
+        val cueFormat = format.buildUpon()
+            .setSampleMimeType(MimeTypes.APPLICATION_MEDIA3_CUES)
+            .setCodecs(format.sampleMimeType)
+            .setCueReplacementBehavior(parsers.getCueReplacementBehavior(format))
+            .build()
+        NextlibSidecarLoading.enable(factory, cueFormat)
+    }
+    loadErrorPolicy?.let { factory.setLoadErrorHandlingPolicy(it) }
+    return factory.createMediaSource(MediaItem.fromUri(subtitle.uri))
 }
 
 /** One seekable sample containing the script; libass owns its event timeline. */

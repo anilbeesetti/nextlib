@@ -3,13 +3,9 @@ package io.github.anilbeesetti.nextlib.media3ext.ffdecoder
 import android.net.Uri
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
-import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ClippingMediaSource
-import androidx.media3.extractor.ExtractorsFactory
-import androidx.media3.extractor.text.SubtitleExtractor
-import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
@@ -43,23 +39,10 @@ class FfmpegMediaSourceFactory(private val dataSources: DataSource.Factory) {
             FfmpegProgressiveMediaExtractor(source, subtitleRenderingMode)
         }).createMediaSource(primary)
         val sources = mutableListOf<MediaSource>(video)
-        val parsers = DefaultSubtitleParserFactory()
         for (subtitle in subtitles) {
-            val format = Format.Builder().setId(subtitle.id).setSampleMimeType(subtitle.mimeType)
-                .setLanguage(subtitle.language).setLabel(subtitle.label).setSelectionFlags(subtitle.selectionFlags)
-                .setRoleFlags(subtitle.roleFlags).setSubsampleOffsetUs(0).build()
-            val extractors = ExtractorsFactory {
-                val extractor = if (subtitleRenderingMode == SubtitleRenderingMode.FFMPEG &&
-                    format.sampleMimeType == MimeTypes.TEXT_SSA
-                ) {
-                    AssFileExtractor(format)
-                } else {
-                    SubtitleExtractor(parsers.create(format), format)
-                }
-                arrayOf(extractor)
-            }
-            sources += ProgressiveMediaSource.Factory(dataSources, extractors)
-                .createMediaSource(MediaItem.fromUri(subtitle.uri))
+            val useNativeAss = subtitleRenderingMode == SubtitleRenderingMode.FFMPEG &&
+                subtitle.mimeType == MimeTypes.TEXT_SSA
+            sources += createSidecarSource(subtitle, dataSources, useNativeAss)
         }
         val merged = if (sources.size == 1) video else MergingMediaSource(*sources.toTypedArray())
         val clipped = if (item.clippingConfiguration == MediaItem.ClippingConfiguration.UNSET) merged

@@ -1,0 +1,194 @@
+package io.github.anilbeesetti.nextlib.media3ext.renderer
+
+import android.net.Uri
+import android.os.SystemClock
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.test.platform.app.InstrumentationRegistry
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegMediaSourceFactory
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.SubtitleRenderingMode
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.withFfmpegSubtitles
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.withSeekableSubtitles
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+@UnstableApi
+class SubtitleResumeTest {
+    @Test fun resumeWithSlowSpeed() = withPlayer {
+        startAt(18_000, speed = 0.5f)
+        awaitCue(SECOND, 18_000)
+    }
+
+    @Test fun resumeWithPositiveDelay() = withPlayer {
+        startAt(18_000, delay = 9_000)
+        awaitCue(SECOND, 18_000)
+    }
+
+    @Test fun lowerSpeedAfterResume() = withPlayer {
+        startAt(18_000)
+        awaitCue(FINAL, 18_000)
+        onMain { subtitleSpeed = 0.5f }
+        awaitCue(SECOND, 18_000)
+    }
+
+    @Test fun increaseDelayAfterResume() = withPlayer {
+        startAt(18_000)
+        awaitCue(FINAL, 18_000)
+        onMain { subtitleDelayMilliseconds = 9_000 }
+        awaitCue(SECOND, 18_000)
+    }
+
+    @Test fun seekWhileDelayIsActive() = withPlayer {
+        startAt(20_000, delay = 9_000)
+        awaitCue(SECOND, 20_000)
+        onMain { seekTo(13_000) }
+        awaitCue(FIRST, 13_000)
+        onMain { seekTo(23_000) }
+        awaitCue("", 23_000)
+    }
+
+    @Test fun ffmpegExtractionCanRewindSidecarAfterResume() = withPlayer(useFfmpegExtraction = true) {
+        startAt(18_000)
+        awaitCue(FINAL, 18_000)
+        onMain { subtitleSpeed = 0.5f }
+        awaitCue(SECOND, 18_000)
+    }
+
+    @Test fun missingUnselectedSidecarDoesNotBlockPlayback() = withPlayer(addMissingSidecar = true) {
+        startAt(18_000, speed = 0.5f)
+        awaitCue(SECOND, 18_000)
+    }
+
+    @Test fun resumeRestoresBothOverlappingWebVttCues() = withPlayer(useWebVtt = true) {
+        startAt(18_000, speed = 0.25f)
+        awaitCue("WebVTT green positioned\nbold & underlined, WebVTT overlapping cue", 18_000)
+    }
+
+    @Test fun slowSidecarDoesNotPreventClippedVideoFromEnding() = withPlayer(clipEndMs = 3_000) {
+        startAt(1_000, speed = 0.5f, delay = 1_000)
+        onMain { play() }
+        awaitState(Player.STATE_ENDED)
+        onMain { assertTrue(currentCues.cues.isEmpty()) }
+    }
+
+    private fun withPlayer(
+        useFfmpegExtraction: Boolean = false,
+        clipEndMs: Long? = null,
+        addMissingSidecar: Boolean = false,
+        useWebVtt: Boolean = false,
+        test: PlaybackFixture.() -> Unit,
+    ) {
+        val fixture = PlaybackFixture(useFfmpegExtraction, clipEndMs, addMissingSidecar, useWebVtt)
+        try {
+            fixture.test()
+        } finally {
+            fixture.onMain { release() }
+        }
+    }
+
+    private class PlaybackFixture(
+        private val useFfmpegExtraction: Boolean,
+        clipEndMs: Long?,
+        addMissingSidecar: Boolean,
+        useWebVtt: Boolean,
+    ) {
+        private val instrumentation = InstrumentationRegistry.getInstrumentation()
+        private val context = instrumentation.context
+        private val dataSources = DefaultDataSource.Factory(context)
+        private val item = MediaItem.Builder()
+            .setUri(if (useFfmpegExtraction) "asset:///subtitles/video.webm" else "asset:///subtitles/video.mp4")
+            .setSubtitleConfigurations(buildList {
+                val file = if (useWebVtt) "styled.vtt" else "basic.srt"
+                add(MediaItem.SubtitleConfiguration.Builder(Uri.parse("asset:///subtitles/$file"))
+                    .setMimeType(if (useWebVtt) MimeTypes.TEXT_VTT else MimeTypes.APPLICATION_SUBRIP)
+                    .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                    .build())
+                if (addMissingSidecar) {
+                    add(MediaItem.SubtitleConfiguration.Builder(Uri.parse("asset:///subtitles/missing.srt"))
+                        .setMimeType(MimeTypes.APPLICATION_SUBRIP)
+                        .setLanguage("fr")
+                        .build())
+                }
+            })
+            .apply {
+                if (clipEndMs != null) {
+                    setClippingConfiguration(MediaItem.ClippingConfiguration.Builder().setEndPositionMs(clipEndMs).build())
+                }
+            }.build()
+        private lateinit var player: ExoPlayer
+
+        init {
+            instrumentation.runOnMainSync {
+                val defaultFactory = DefaultMediaSourceFactory(context).setDataSourceFactory(dataSources)
+                val sourceFactory = if (clipEndMs == null) defaultFactory.withSeekableSubtitles(dataSources)
+                else defaultFactory.withFfmpegSubtitles(dataSources)
+                player = ExoPlayer.Builder(context)
+                    .setMediaSourceFactory(sourceFactory)
+                    .setRenderersFactory(NextRenderersFactory(context))
+                    .build()
+            }
+        }
+
+        fun onMain(action: ExoPlayer.() -> Unit) = instrumentation.runOnMainSync { player.action() }
+
+        fun startAt(positionMs: Long, speed: Float = 1f, delay: Long = 0) = onMain {
+            subtitleSpeed = speed
+            subtitleDelayMilliseconds = delay
+            if (useFfmpegExtraction) {
+                setMediaSource(
+                    FfmpegMediaSourceFactory(dataSources).createMediaSource(item, SubtitleRenderingMode.MEDIA3),
+                    positionMs,
+                )
+            } else {
+                setMediaItem(item, positionMs)
+            }
+            prepare()
+        }
+
+        fun awaitCue(expected: String, positionMs: Long) {
+            val deadline = SystemClock.elapsedRealtime() + 5_000
+            var observed = ""
+            var ready = false
+            do {
+                onMain {
+                    playerError?.let { throw AssertionError("Playback failed", it) }
+                    ready = playbackState == Player.STATE_READY
+                    observed = currentCues.cues.joinToString { it.text.toString() }
+                    if (ready) assertEquals("Video position", positionMs, currentPosition)
+                }
+                if (ready && observed.startsWith(expected) && (expected.isNotEmpty() || observed.isEmpty())) return
+                SystemClock.sleep(25)
+            } while (SystemClock.elapsedRealtime() < deadline)
+            throw AssertionError("Expected '$expected' at video time ${positionMs}ms, got '$observed', ready=$ready")
+        }
+
+        fun awaitState(expected: Int) {
+            val deadline = SystemClock.elapsedRealtime() + 6_000
+            var state: Int
+            do {
+                state = Player.STATE_IDLE
+                onMain {
+                    playerError?.let { throw AssertionError("Playback failed", it) }
+                    state = playbackState
+                }
+                if (state == expected) return
+                SystemClock.sleep(25)
+            } while (SystemClock.elapsedRealtime() < deadline)
+            assertEquals("Playback state", expected, state)
+        }
+    }
+
+    private companion object {
+        const val FIRST = "SRT bold"
+        const val SECOND = "SRT second cue"
+        const val FINAL = "SRT final cue"
+    }
+}
