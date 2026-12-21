@@ -21,6 +21,7 @@ import androidx.media3.extractor.mkv.MatroskaExtractor
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.extractor.text.SubtitleTranscodingExtractorOutput
+import io.github.anilbeesetti.nextlib.media3ext.renderer.EmbeddedCueArchive
 import java.io.EOFException
 
 /** Media3 extractors with WebM WebVTT support and Matroska font attachments for [FfmpegTextRenderer]. */
@@ -50,12 +51,23 @@ class FfmpegSubtitleExtractorsFactory @JvmOverloads constructor(
             if (extractor !is MatroskaExtractor) extractor else {
                 val matroska = SubtitleMatroskaExtractor(parsers, matroskaFlags)
                 object : ForwardingExtractor(matroska) {
+                    private val cueArchive = EmbeddedCueArchive()
+
                     override fun read(input: ExtractorInput, seekPosition: PositionHolder) =
                         matroska.readWithIndexedFonts(input, seekPosition)
 
+                    override fun seek(position: Long, timeUs: Long) {
+                        cueArchive.onExtractorSeek()
+                        super.seek(position, timeUs)
+                    }
+
                     override fun init(output: ExtractorOutput) {
                         // Adapt container packets before Media3 parses them into cues.
-                        val target = if (transcode) SubtitleTranscodingExtractorOutput(output, parsers) else output
+                        val target = if (transcode) {
+                            SubtitleTranscodingExtractorOutput(cueArchive.wrap(output), parsers)
+                        } else {
+                            output
+                        }
                         matroska.init(object : ExtractorOutput by target {
                             override fun track(id: Int, type: Int): TrackOutput = matroska.wrap(target.track(id, type))
                         })

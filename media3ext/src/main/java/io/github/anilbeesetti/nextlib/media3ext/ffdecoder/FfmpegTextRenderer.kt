@@ -16,9 +16,12 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.FormatHolder
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.RendererCapabilities
+import androidx.media3.exoplayer.RendererConfiguration
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.SampleStream
 import androidx.media3.exoplayer.text.TextOutput
 import io.github.anilbeesetti.nextlib.media3ext.renderer.OffsetRenderer
+import io.github.anilbeesetti.nextlib.media3ext.renderer.ReplayableCueStream
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -49,14 +52,37 @@ class FfmpegTextRenderer private constructor(private val renderer: NativeRendere
         }
         // Renderer timestamps include a large stream offset. Apply speed only to media time.
         val offset = renderer.offsetUs
+        val mediaPositionUs = positionUs - offset
+        val subtitlePositionUs = getOffsetAdjustedPositionUs(mediaPositionUs)
         renderer.playbackPositionUs = positionUs
-        renderer.render(getOffsetAdjustedPositionUs(positionUs - offset) + offset, elapsedRealtimeUs)
+        renderer.render(subtitlePositionUs + offset, elapsedRealtimeUs)
     }
 
     override fun resetPosition(positionUs: Long, sampleStreamIsResetToKeyFrame: Boolean) {
         renderer.seekPositionUs = getOffsetAdjustedPositionUs(positionUs - renderer.offsetUs) + renderer.offsetUs
         renderer.resetPosition(positionUs, sampleStreamIsResetToKeyFrame)
     }
+
+    override fun enable(configuration: RendererConfiguration, formats: Array<Format>, stream: SampleStream,
+        positionUs: Long, joining: Boolean, mayRenderStartOfStream: Boolean, startPositionUs: Long,
+        offsetUs: Long, mediaPeriodId: MediaSource.MediaPeriodId) {
+        renderer.enable(configuration, formats, wrapPgsStream(formats, stream), positionUs, joining,
+            mayRenderStartOfStream, startPositionUs, offsetUs, mediaPeriodId)
+    }
+
+    override fun replaceStream(formats: Array<Format>, stream: SampleStream,
+        startPositionUs: Long, offsetUs: Long, mediaPeriodId: MediaSource.MediaPeriodId) {
+        renderer.replaceStream(formats, wrapPgsStream(formats, stream), startPositionUs, offsetUs, mediaPeriodId)
+    }
+
+    override fun getStream(): SampleStream? {
+        val stream = renderer.stream
+        return (stream as? ReplayableCueStream)?.source ?: stream
+    }
+
+    private fun wrapPgsStream(formats: Array<Format>, stream: SampleStream): SampleStream =
+        formats.firstOrNull()?.takeIf { it.sampleMimeType == MimeTypes.APPLICATION_PGS }
+            ?.let { ReplayableCueStream(stream, it) } ?: stream
 
     private class NativeRenderer(
         val context: Context,
@@ -135,6 +161,7 @@ class FfmpegTextRenderer private constructor(private val renderer: NativeRendere
                 outputEnded = false
             } else {
                 resetDecoder()
+                (stream as? ReplayableCueStream)?.clear()
             }
             updateOutput(emptyList(), positionUs)
         }

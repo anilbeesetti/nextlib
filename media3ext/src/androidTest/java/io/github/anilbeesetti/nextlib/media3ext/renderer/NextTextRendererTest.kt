@@ -8,6 +8,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.text.Cue
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.Clock
+import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.decoder.DecoderInputBuffer
 import androidx.media3.exoplayer.FormatHolder
@@ -17,6 +18,11 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.SampleStream
 import androidx.media3.exoplayer.source.SinglePeriodTimeline
 import androidx.media3.exoplayer.text.TextOutput
+import androidx.media3.extractor.DiscardingTrackOutput
+import androidx.media3.extractor.ExtractorOutput
+import androidx.media3.extractor.ForwardingTrackOutput
+import androidx.media3.extractor.SeekMap
+import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.text.CueEncoder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
@@ -161,6 +167,54 @@ class NextTextRendererTest {
         stream.seekTo(0)
         buffer.clear()
         assertEquals(C.RESULT_NOTHING_READ, stream.readData(holder, buffer, 0))
+    }
+
+    @Test fun archiveWaitsForUpstreamPrerollWithoutRepeatingItsCue() {
+        val cue = Sample(1_000, 2_000, "one")
+        val format = archivedSample(MimeTypes.APPLICATION_MEDIA3_CUES, cue).second
+        val available = mutableListOf<Sample>()
+        val stream = ReplayableCueStream(CueStream(format, available), format)
+        stream.setRenderPosition(1_500_000)
+        val holder = FormatHolder()
+        val buffer = DecoderInputBuffer(DecoderInputBuffer.BUFFER_REPLACEMENT_MODE_NORMAL)
+        assertEquals(C.RESULT_FORMAT_READ, stream.readData(holder, buffer, 0))
+        assertEquals(C.RESULT_NOTHING_READ, stream.readData(holder, buffer, 0))
+        available.add(cue)
+        assertEquals(C.RESULT_BUFFER_READ, stream.readData(holder, buffer, 0))
+        assertEquals(1_000_000L, buffer.timeUs)
+        buffer.clear()
+        assertEquals(C.RESULT_NOTHING_READ, stream.readData(holder, buffer, 0))
+        available.add(Sample(4_000, 2_000, "later"))
+        assertEquals(C.RESULT_BUFFER_READ, stream.readData(holder, buffer, 0))
+        assertEquals(4_000_000L, buffer.timeUs)
+    }
+
+    @Test fun extractorSeekDoesNotReplayPgsDisplayAcrossAnUnreadClear() {
+        val (archive, format) = archivedSample(MimeTypes.APPLICATION_PGS, Sample(1_000, byteArrayOf(42)))
+        val track = format.customData as EmbeddedCueArchive.Track
+        assertEquals(1, track.samplesBefore(Long.MAX_VALUE).size)
+        archive.onExtractorSeek()
+        assertTrue(track.samplesBefore(Long.MAX_VALUE).isEmpty())
+    }
+
+    private fun archivedSample(mime: String, sample: Sample): Pair<EmbeddedCueArchive, Format> {
+        lateinit var recordedFormat: Format
+        val archive = EmbeddedCueArchive()
+        val output = archive.wrap(object : ExtractorOutput {
+            override fun track(id: Int, type: Int): TrackOutput = object : ForwardingTrackOutput(DiscardingTrackOutput()) {
+                override fun format(format: Format) {
+                    recordedFormat = format
+                }
+            }
+            override fun endTracks() = Unit
+            override fun seekMap(seekMap: SeekMap) = Unit
+        })
+        val track = output.track(0, C.TRACK_TYPE_TEXT)
+        track.format(Format.Builder().setSampleMimeType(mime)
+            .setCueReplacementBehavior(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE).build())
+        track.sampleData(ParsableByteArray(sample.bytes), sample.bytes.size)
+        track.sampleMetadata(sample.startMs * 1_000, C.BUFFER_FLAG_KEY_FRAME, sample.bytes.size, 0, null)
+        return archive to recordedFormat
     }
 
     private fun withRenderer(

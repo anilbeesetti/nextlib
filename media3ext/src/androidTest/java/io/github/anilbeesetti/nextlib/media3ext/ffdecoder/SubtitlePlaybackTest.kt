@@ -134,6 +134,21 @@ class SubtitlePlaybackTest {
             }
             throw AssertionError("$description timed out waiting for cues")
         }
+        fun awaitSelectedTextMime(description: String): String? {
+            val deadline = SystemClock.elapsedRealtime() + 5_000
+            do {
+                error.get()?.let { throw AssertionError(description, it) }
+                var selectedMime: String? = null
+                instrumentation.runOnMainSync {
+                    selectedMime = player.currentTracks.groups
+                        .firstOrNull { it.type == C.TRACK_TYPE_TEXT && it.isSelected }
+                        ?.getTrackFormat(0)?.sampleMimeType
+                }
+                if (selectedMime != null) return selectedMime
+                SystemClock.sleep(25)
+            } while (SystemClock.elapsedRealtime() < deadline)
+            throw AssertionError("$description did not select a subtitle track")
+        }
         val cases = listOf(
             "styled.ass.mkv" to null,
             "video.mp4" to "styled.ass",
@@ -171,9 +186,8 @@ class SubtitlePlaybackTest {
                         assertNotNull("$description rendered no bitmap", cue.bitmap)
                     }
                     if (mode == SubtitleRenderingMode.MEDIA3) {
+                        assertEquals(description, MimeTypes.APPLICATION_MEDIA3_CUES, awaitSelectedTextMime(description))
                         instrumentation.runOnMainSync {
-                            val text = player.currentTracks.groups.single { it.type == C.TRACK_TYPE_TEXT && it.isSelected }
-                            assertEquals(description, MimeTypes.APPLICATION_MEDIA3_CUES, text.getTrackFormat(0).sampleMimeType)
                             outputs.clear()
                             player.pause()
                             player.seekTo(22_000)

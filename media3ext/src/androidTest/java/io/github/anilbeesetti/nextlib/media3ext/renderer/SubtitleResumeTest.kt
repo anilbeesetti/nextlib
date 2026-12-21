@@ -14,6 +14,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegMediaSourceFactory
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegSubtitleExtractorsFactory
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.SubtitleRenderingMode
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.withFfmpegSubtitles
@@ -103,6 +104,37 @@ class SubtitleResumeTest {
         awaitCue("", 23_000)
     }
 
+    @Test fun embeddedSrtShowsEarlierCueWhenEnabledAfterSeek() = withPlayer(embeddedFile = "basic.srt.mkv") {
+        setTextEnabled(false)
+        startAt(0)
+        awaitState(Player.STATE_READY)
+        onMain { seekTo(18_000) }
+        awaitCue("", 18_000)
+        setTextEnabled(true)
+        awaitCue(FINAL, 18_000)
+        onMain { subtitleDelayMilliseconds = 16_000 }
+        awaitCue(FIRST, 18_000)
+        onMain { subtitleDelayMilliseconds = 9_000 }
+        awaitCue(SECOND, 18_000, timeoutMs = 500)
+        onMain { subtitleDelayMilliseconds = 0 }
+        awaitCue(FINAL, 18_000, timeoutMs = 500)
+    }
+
+    @Test fun embeddedPgsShowsEarlierBitmapWhenEnabledAfterSeek() = withPlayer(embeddedFile = "bitmap.sup.mkv") {
+        setTextEnabled(false)
+        startAt(0)
+        awaitState(Player.STATE_READY)
+        onMain { seekTo(18_000) }
+        awaitCue("", 18_000)
+        setTextEnabled(true)
+        onMain { subtitleDelayMilliseconds = 16_000 }
+        awaitCue("bitmap", 18_000)
+        onMain { subtitleDelayMilliseconds = 11_500 }
+        awaitCue("", 18_000)
+        onMain { subtitleDelayMilliseconds = 9_000 }
+        awaitCue("bitmap", 18_000)
+    }
+
     @Test fun ffmpegExtractionCanRewindSidecarAfterResume() = withPlayer(useFfmpegExtraction = true) {
         startAt(18_000)
         awaitCue(FINAL, 18_000)
@@ -133,9 +165,10 @@ class SubtitleResumeTest {
         addMissingSidecar: Boolean = false,
         useWebVtt: Boolean = false,
         subtitleUri: Uri? = null,
+        embeddedFile: String? = null,
         test: PlaybackFixture.() -> Unit,
     ) {
-        val fixture = PlaybackFixture(useFfmpegExtraction, clipEndMs, addMissingSidecar, useWebVtt, subtitleUri)
+        val fixture = PlaybackFixture(useFfmpegExtraction, clipEndMs, addMissingSidecar, useWebVtt, subtitleUri, embeddedFile)
         try {
             fixture.test()
         } finally {
@@ -149,13 +182,19 @@ class SubtitleResumeTest {
         addMissingSidecar: Boolean,
         useWebVtt: Boolean,
         subtitleUri: Uri?,
+        embeddedFile: String?,
     ) {
         private val instrumentation = InstrumentationRegistry.getInstrumentation()
         private val context = instrumentation.context
         private val dataSources = DefaultDataSource.Factory(context)
         private val item = MediaItem.Builder()
-            .setUri(if (useFfmpegExtraction) "asset:///subtitles/video.webm" else "asset:///subtitles/video.mp4")
+            .setUri(when {
+                embeddedFile != null -> "asset:///subtitles/$embeddedFile"
+                useFfmpegExtraction -> "asset:///subtitles/video.webm"
+                else -> "asset:///subtitles/video.mp4"
+            })
             .setSubtitleConfigurations(buildList {
+                if (embeddedFile != null) return@buildList
                 val file = if (useWebVtt) "styled.vtt" else "basic.srt"
                 add(MediaItem.SubtitleConfiguration.Builder(subtitleUri ?: Uri.parse("asset:///subtitles/$file"))
                     .setMimeType(if (useWebVtt) MimeTypes.TEXT_VTT else MimeTypes.APPLICATION_SUBRIP)
@@ -177,9 +216,13 @@ class SubtitleResumeTest {
 
         init {
             instrumentation.runOnMainSync {
-                val defaultFactory = DefaultMediaSourceFactory(context).setDataSourceFactory(dataSources)
-                val sourceFactory = if (clipEndMs == null) defaultFactory.withSeekableSubtitles(dataSources)
-                else defaultFactory.withFfmpegSubtitles(dataSources)
+                val defaultFactory = DefaultMediaSourceFactory(context, FfmpegSubtitleExtractorsFactory())
+                    .setDataSourceFactory(dataSources)
+                val sourceFactory = if (clipEndMs != null || embeddedFile == "bitmap.sup.mkv") {
+                    defaultFactory.withFfmpegSubtitles(dataSources)
+                } else {
+                    defaultFactory.withSeekableSubtitles(dataSources)
+                }
                 player = ExoPlayer.Builder(context)
                     .setMediaSourceFactory(sourceFactory)
                     .setRenderersFactory(NextRenderersFactory(context))
@@ -188,6 +231,12 @@ class SubtitleResumeTest {
         }
 
         fun onMain(action: ExoPlayer.() -> Unit) = instrumentation.runOnMainSync { player.action() }
+
+        fun setTextEnabled(enabled: Boolean) = onMain {
+            trackSelectionParameters = trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !enabled)
+                .build()
+        }
 
         fun startAt(positionMs: Long, speed: Float = 1f, delay: Long = 0) = onMain {
             subtitleSpeed = speed
@@ -211,7 +260,7 @@ class SubtitleResumeTest {
                 onMain {
                     playerError?.let { throw AssertionError("Playback failed", it) }
                     ready = playbackState == Player.STATE_READY
-                    observed = currentCues.cues.joinToString { it.text.toString() }
+                    observed = currentCues.cues.joinToString { if (it.bitmap != null) "bitmap" else it.text.toString() }
                     if (ready) assertEquals("Video position", positionMs, currentPosition)
                 }
                 if (ready && observed.startsWith(expected) && (expected.isNotEmpty() || observed.isEmpty())) return

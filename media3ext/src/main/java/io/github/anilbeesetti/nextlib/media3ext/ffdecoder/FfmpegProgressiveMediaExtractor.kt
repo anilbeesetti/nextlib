@@ -27,6 +27,7 @@ import androidx.media3.extractor.ts.TsPayloadReader.TrackIdGenerator
 import androidx.media3.common.Metadata
 import androidx.media3.container.OpusUtil
 import androidx.media3.extractor.metadata.id3.BinaryFrame
+import io.github.anilbeesetti.nextlib.media3ext.renderer.EmbeddedCueArchive
 import java.util.Locale
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -45,6 +46,7 @@ internal class FfmpegProgressiveMediaExtractor(
     private val mimes = mutableMapOf<Int, String>()
     private val adtsReaders = mutableMapOf<Int, AdtsReader>()
     private val fonts = mutableListOf<ByteArray>()
+    private var cueArchive = EmbeddedCueArchive()
     private var handle = 0L
     private var started = false
     private var pendingSeekUs: Long? = null
@@ -61,7 +63,7 @@ internal class FfmpegProgressiveMediaExtractor(
                         !usesNativeSubtitles(format.sampleMimeType) && parsers.supportsFormat(format)
                 }
             }
-            this.output = SubtitleTranscodingExtractorOutput(output, subtitleParsers)
+            this.output = SubtitleTranscodingExtractorOutput(cueArchive.wrap(output), subtitleParsers)
             if (!FfmpegLibrary.isAvailable()) throw IOException("FFmpeg extraction library unavailable")
             handle = try { nativeOpen() } catch (e: IOException) {
                 throw ParserException.createForMalformedContainer("FFmpeg could not probe media", e)
@@ -75,6 +77,7 @@ internal class FfmpegProgressiveMediaExtractor(
         // A failed native packet read cannot safely resume partial parser state through Loader retries.
         return try {
             pendingSeekUs?.let {
+                cueArchive.onExtractorSeek()
                 output.resetSubtitleParsers()
                 adtsReaders.values.forEach(AdtsReader::seek)
                 nativeSeek(handle, it)
@@ -95,6 +98,7 @@ internal class FfmpegProgressiveMediaExtractor(
         if (handle != 0L) { nativeRelease(handle); handle = 0L }
         tracks.clear(); formats.clear(); fonts.clear(); mimes.clear(); nalLengths.clear()
         adtsReaders.clear()
+        cueArchive = EmbeddedCueArchive()
         started = false
         pendingSeekUs = null
     }

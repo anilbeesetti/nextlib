@@ -75,15 +75,15 @@ class NextTextRenderer(
         }
         val adjustedPositionUs = getOffsetAdjustedPositionUs(mediaPositionUs)
         val movedBackward = lastPositionUs != C.TIME_UNSET && adjustedPositionUs < lastPositionUs
-        if (stream != null && (movedBackward || (timingChanged && stream.hasSidecarTimeline))) {
-            // A sidecar can look up either direction immediately. Embedded cues can replay retained packets.
+        if (stream != null && (movedBackward || timingChanged)) {
             stream.seekTo(adjustedPositionUs)
             val streamWasFinal = delegate.isCurrentStreamFinal
-            delegate.resetPosition(adjustedPositionUs + streamOffsetUs, stream.hasSidecarTimeline)
+            // This reset moves only the subtitle clock, so keep the real sample cursor.
+            delegate.resetPosition(adjustedPositionUs + streamOffsetUs, true)
             if (streamWasFinal) delegate.setCurrentStreamFinal()
         }
         lastPositionUs = adjustedPositionUs
-        cueStream?.setRenderPosition(adjustedPositionUs)
+        stream?.setRenderPosition(adjustedPositionUs)
         delegate.render(adjustedPositionUs + streamOffsetUs, elapsedRealtimeUs)
     }
 

@@ -2,6 +2,7 @@ package io.github.anilbeesetti.nextlib.media3ext.renderer
 
 import androidx.media3.common.C
 import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.decoder.DecoderInputBuffer
 import androidx.media3.exoplayer.FormatHolder
@@ -19,13 +20,17 @@ internal class ReplayableCueStream(
     private val history = ArrayDeque<Sample>()
     private val replay = ArrayDeque<Sample>()
     private val decoder = CueDecoder()
+    private val sourcePeek = DecoderInputBuffer(DecoderInputBuffer.BUFFER_REPLACEMENT_MODE_DISABLED)
     private var historyBytes = 0
     private var renderPositionUs = 0L
+    private var archiveNeedsIndex = true
+    private var lastReadTimeUs = C.TIME_UNSET
     private var sidecarEnded = false
     private var sidecarSnapshot: List<CuesWithTiming>? = null
     private var sidecarSamples: Iterator<CuesWithTiming>? = null
     private var nextSidecarSample: CuesWithTiming? = null
     private val encoder = CueEncoder()
+    private val replaysRawPgs = format.sampleMimeType == MimeTypes.APPLICATION_PGS
 
     val hasSidecarTimeline: Boolean get() = format.customData is SidecarCueTimeline
 
@@ -42,9 +47,22 @@ internal class ReplayableCueStream(
     fun seekTo(positionUs: Long) {
         sidecarSamples = null
         if (hasSidecarTimeline) return
+        archiveNeedsIndex = true
+        if (format.customData is EmbeddedCueArchive.Track) replay.clear() else indexHistory(positionUs)
+    }
+
+    private fun indexHistory(positionUs: Long, archived: List<EmbeddedCueArchive.Sample> = emptyList()) {
         replay.clear()
-        val byStartTime = history.sortedBy { it.timeUs }
-        if (format.cueReplacementBehavior == Format.CUE_REPLACEMENT_BEHAVIOR_MERGE) {
+        val archivedByTime = archived.groupBy { it.timeUs }
+        val historyOutsideArchive = history.filter { sample ->
+            archivedByTime[sample.timeUs]?.none { it.data.contentEquals(sample.data) } ?: true
+        }
+        val byStartTime = (historyOutsideArchive +
+            archived.map { Sample(it.timeUs, it.data, it) }).sortedBy { it.timeUs }
+        if (replaysRawPgs) {
+            // PGS packets can depend on palettes and objects from earlier display sets.
+            replay.addAll(byStartTime)
+        } else if (format.cueReplacementBehavior == Format.CUE_REPLACEMENT_BEHAVIOR_MERGE) {
             for (sample in byStartTime) {
                 if (sample.timeUs >= positionUs || sample.endTimeUs() > positionUs) replay.addLast(sample)
             }
@@ -59,6 +77,8 @@ internal class ReplayableCueStream(
         history.clear()
         replay.clear()
         historyBytes = 0
+        archiveNeedsIndex = true
+        lastReadTimeUs = C.TIME_UNSET
         sidecarSamples = null
         sidecarSnapshot = null
         nextSidecarSample = null
@@ -74,6 +94,24 @@ internal class ReplayableCueStream(
         }
         val sidecar = (format.customData as? SidecarCueTimeline)?.cues
         if (sidecar != null) return readSidecar(sidecar, holder, buffer, readFlags)
+        val archive = format.customData as? EmbeddedCueArchive.Track
+        if (archiveNeedsIndex && archive != null && readFlags and SampleStream.FLAG_REQUIRE_FORMAT == 0) {
+            sourcePeek.clear()
+            val result = source.readData(holder, sourcePeek, SampleStream.FLAG_PEEK or SampleStream.FLAG_OMIT_SAMPLE_DATA)
+            if (result == C.RESULT_FORMAT_READ) {
+                updateFormat(holder)
+                return result
+            }
+            val beforeUs = when {
+                sourcePeek.isEndOfStream -> Long.MAX_VALUE
+                result == C.RESULT_BUFFER_READ -> sourcePeek.timeUs
+                // While loading, only replay packets known to precede the upstream cursor.
+                lastReadTimeUs != C.TIME_UNSET -> lastReadTimeUs
+                else -> return result
+            }
+            indexHistory(renderPositionUs, archive.samplesBefore(beforeUs))
+            archiveNeedsIndex = false
+        }
         val sample = replay.firstOrNull()
         if (sample != null) {
             if (readFlags and SampleStream.FLAG_REQUIRE_FORMAT != 0) {
@@ -91,13 +129,13 @@ internal class ReplayableCueStream(
         }
         val result = source.readData(holder, buffer, readFlags)
         if (result == C.RESULT_FORMAT_READ) {
-            val newFormat = checkNotNull(holder.format)
-            if (format != newFormat) clear()
-            format = newFormat
+            updateFormat(holder)
         }
         if (!hasSidecarTimeline && result == C.RESULT_BUFFER_READ && !buffer.isEndOfStream &&
             readFlags and (SampleStream.FLAG_PEEK or SampleStream.FLAG_OMIT_SAMPLE_DATA) == 0
         ) {
+            lastReadTimeUs = buffer.timeUs
+            if (replaysRawPgs) return result
             val data = checkNotNull(buffer.data).duplicate().apply { flip() }
             val size = data.remaining()
             if (size > MAX_HISTORY_BYTES) {
@@ -111,6 +149,12 @@ internal class ReplayableCueStream(
             }
         }
         return result
+    }
+
+    private fun updateFormat(holder: FormatHolder) {
+        val newFormat = checkNotNull(holder.format)
+        if (format != newFormat) clear()
+        format = newFormat
     }
 
     private fun readSidecar(
@@ -156,10 +200,15 @@ internal class ReplayableCueStream(
         return C.RESULT_BUFFER_READ
     }
 
-    private inner class Sample(val timeUs: Long, val data: ByteArray) {
+    private inner class Sample(
+        val timeUs: Long,
+        val data: ByteArray,
+        private val archived: EmbeddedCueArchive.Sample? = null,
+    ) {
         private var endTimeUs = C.TIME_UNSET
 
         fun endTimeUs(): Long {
+            archived?.let { return it.endTimeUs(decoder) }
             if (endTimeUs == C.TIME_UNSET) {
                 endTimeUs = decoder.decode(timeUs, data, 0, data.size).endTimeUs
             }
