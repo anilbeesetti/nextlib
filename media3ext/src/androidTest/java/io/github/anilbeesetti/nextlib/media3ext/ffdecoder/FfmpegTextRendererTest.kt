@@ -212,6 +212,23 @@ class FfmpegTextRendererTest {
         }
     }
 
+    @Test fun pgsRewindRestoresEarlierBitmapAcrossAnExplicitClear() {
+        val format = Format.Builder().setSampleMimeType(MimeTypes.APPLICATION_PGS).build()
+        FfmpegSubtitleDecoder(context, format, null).use { decoder ->
+            val display = asset("pgs-display.bin")
+            decode(decoder, display, 1_000_000)
+            decode(decoder, asset("pgs-clear.bin"), 7_000_000)
+            decode(decoder, display, 8_000_000)
+            assertTrue(decoder.render(2_000_000, 1280, 720)!!.isNotEmpty())
+            assertTrue(decoder.render(7_500_000, 1280, 720)!!.isEmpty())
+            assertTrue(decoder.render(9_000_000, 1280, 720)!!.isNotEmpty())
+            assertTrue("Moving the subtitle clock backward must restore the earlier bitmap",
+                decoder.render(6_000_000, 1280, 720)!!.isNotEmpty())
+            assertTrue(decoder.render(7_500_000, 1280, 720)!!.isEmpty())
+            assertTrue(decoder.render(9_000_000, 1280, 720)!!.isNotEmpty())
+        }
+    }
+
     @Test fun vobsubWithoutCodecPrivateSizeUsesPalCanvas() {
         val format = Format.Builder().setSampleMimeType(MimeTypes.APPLICATION_VOBSUB).build()
         FfmpegSubtitleDecoder(context, format, null).use { decoder ->
