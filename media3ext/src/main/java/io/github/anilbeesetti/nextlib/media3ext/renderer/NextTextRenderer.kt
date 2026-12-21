@@ -45,13 +45,17 @@ class NextTextRenderer(
     }
 
     override fun getDurationToProgressUs(positionUs: Long, elapsedRealtimeUs: Long): Long {
-        if (renderedDelayMs != syncOffsetMilliseconds || renderedSubtitleSpeed != syncSpeedMultiplier) return 0
+        if (hasPendingTimingChange()) return 0
         val subtitlePositionUs = getOffsetAdjustedPositionUs(positionUs - streamOffsetUs) + streamOffsetUs
         val durationUs = delegate.getDurationToProgressUs(subtitlePositionUs, elapsedRealtimeUs)
         return (durationUs / renderedSubtitleSpeed.toDouble()).toLong()
     }
 
+    private fun hasPendingTimingChange(): Boolean =
+        renderedDelayMs != syncOffsetMilliseconds || renderedSubtitleSpeed != syncSpeedMultiplier
+
     override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
+        val timingChanged = hasPendingTimingChange()
         renderedDelayMs = syncOffsetMilliseconds
         renderedSubtitleSpeed = syncSpeedMultiplier
         val mediaPositionUs = positionUs - streamOffsetUs
@@ -70,14 +74,13 @@ class NextTextRenderer(
             return
         }
         val adjustedPositionUs = getOffsetAdjustedPositionUs(mediaPositionUs)
-        if (lastPositionUs != C.TIME_UNSET && adjustedPositionUs < lastPositionUs) {
-            cueStream?.let { stream ->
-                stream.rewind(adjustedPositionUs)
-                // The cue resolver discards past events. Replay them through a fresh resolver.
-                val streamWasFinal = delegate.isCurrentStreamFinal
-                delegate.resetPosition(adjustedPositionUs + streamOffsetUs, false)
-                if (streamWasFinal) delegate.setCurrentStreamFinal()
-            }
+        val movedBackward = lastPositionUs != C.TIME_UNSET && adjustedPositionUs < lastPositionUs
+        if (stream != null && (movedBackward || (timingChanged && stream.hasSidecarTimeline))) {
+            // A sidecar can look up either direction immediately. Embedded cues can replay retained packets.
+            stream.seekTo(adjustedPositionUs)
+            val streamWasFinal = delegate.isCurrentStreamFinal
+            delegate.resetPosition(adjustedPositionUs + streamOffsetUs, stream.hasSidecarTimeline)
+            if (streamWasFinal) delegate.setCurrentStreamFinal()
         }
         lastPositionUs = adjustedPositionUs
         cueStream?.setRenderPosition(adjustedPositionUs)

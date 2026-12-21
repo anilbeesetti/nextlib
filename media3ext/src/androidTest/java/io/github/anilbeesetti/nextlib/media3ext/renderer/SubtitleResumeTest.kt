@@ -42,6 +42,34 @@ class SubtitleResumeTest {
             outputs.poll(500, TimeUnit.MILLISECONDS))
     }
 
+    @Test fun reducingLargeDelayWhilePausedJumpsDirectlyToTheCurrentSidecarCue() {
+        val context = InstrumentationRegistry.getInstrumentation().context
+        val subtitle = java.io.File.createTempFile("dense-cues", ".srt", context.cacheDir)
+        try {
+            subtitle.writeText(buildString {
+                for (index in 0 until 96) {
+                    val second = (index / 4).toString().padStart(2, '0')
+                    val start = (index % 4 * 250).toString().padStart(3, '0')
+                    val end = (index % 4 * 250 + 249).toString().padStart(3, '0')
+                    appendLine(index + 1)
+                    appendLine("00:00:$second,$start --> 00:00:$second,$end")
+                    appendLine("Cue $index")
+                    appendLine()
+                }
+            })
+            withPlayer(subtitleUri = Uri.fromFile(subtitle)) {
+                startAt(18_000)
+                awaitCue("Cue 72", 18_000)
+                onMain { subtitleDelayMilliseconds = 24_000 }
+                awaitCue("", 18_000)
+                onMain { subtitleDelayMilliseconds = 0 }
+                awaitCue("Cue 72", 18_000, timeoutMs = 500)
+            }
+        } finally {
+            subtitle.delete()
+        }
+    }
+
     @Test fun resumeWithSlowSpeed() = withPlayer {
         startAt(18_000, speed = 0.5f)
         awaitCue(SECOND, 18_000)
@@ -104,9 +132,10 @@ class SubtitleResumeTest {
         clipEndMs: Long? = null,
         addMissingSidecar: Boolean = false,
         useWebVtt: Boolean = false,
+        subtitleUri: Uri? = null,
         test: PlaybackFixture.() -> Unit,
     ) {
-        val fixture = PlaybackFixture(useFfmpegExtraction, clipEndMs, addMissingSidecar, useWebVtt)
+        val fixture = PlaybackFixture(useFfmpegExtraction, clipEndMs, addMissingSidecar, useWebVtt, subtitleUri)
         try {
             fixture.test()
         } finally {
@@ -119,6 +148,7 @@ class SubtitleResumeTest {
         clipEndMs: Long?,
         addMissingSidecar: Boolean,
         useWebVtt: Boolean,
+        subtitleUri: Uri?,
     ) {
         private val instrumentation = InstrumentationRegistry.getInstrumentation()
         private val context = instrumentation.context
@@ -127,7 +157,7 @@ class SubtitleResumeTest {
             .setUri(if (useFfmpegExtraction) "asset:///subtitles/video.webm" else "asset:///subtitles/video.mp4")
             .setSubtitleConfigurations(buildList {
                 val file = if (useWebVtt) "styled.vtt" else "basic.srt"
-                add(MediaItem.SubtitleConfiguration.Builder(Uri.parse("asset:///subtitles/$file"))
+                add(MediaItem.SubtitleConfiguration.Builder(subtitleUri ?: Uri.parse("asset:///subtitles/$file"))
                     .setMimeType(if (useWebVtt) MimeTypes.TEXT_VTT else MimeTypes.APPLICATION_SUBRIP)
                     .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
                     .build())
@@ -173,8 +203,8 @@ class SubtitleResumeTest {
             prepare()
         }
 
-        fun awaitCue(expected: String, positionMs: Long) {
-            val deadline = SystemClock.elapsedRealtime() + 5_000
+        fun awaitCue(expected: String, positionMs: Long, timeoutMs: Long = 5_000) {
+            val deadline = SystemClock.elapsedRealtime() + timeoutMs
             var observed = ""
             var ready = false
             do {

@@ -39,7 +39,7 @@ internal class ReplayableCueStream(
         return true
     }
 
-    fun rewind(positionUs: Long) {
+    fun seekTo(positionUs: Long) {
         sidecarSamples = null
         if (hasSidecarTimeline) return
         replay.clear()
