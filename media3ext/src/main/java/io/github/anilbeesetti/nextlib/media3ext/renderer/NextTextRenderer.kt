@@ -271,7 +271,7 @@ var ExoPlayer.subtitleDelayMilliseconds: Long
  * - Setting a value has no effect if no text renderer is available
  * - Changes take effect immediately on the next render cycle
  * - This adjustment is independent of [subtitleDelayMilliseconds]
- * - Speed adjustment is applied **before** delay offset in the calculation
+ * - Delay shifts the video position before the speed multiplier maps it to subtitle time
  *
  * ## Combining with Delay
  *

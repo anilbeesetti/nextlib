@@ -143,6 +143,9 @@ player.subtitleDelayMilliseconds = 500L
 player.subtitleSpeed = 1.002f
 ```
 
+Delay is measured in video time. The renderer looks up subtitles at
+`(video position - subtitle delay) × subtitle speed`.
+
 Matroska font attachments are loaded through `FfmpegSubtitleExtractorsFactory`.
 Embedded ASS `[Fonts]` sections are supported, with Android system fonts as fallback.
 Custom renderer integrations can supply a fonts directory to `FfmpegTextRenderer`.

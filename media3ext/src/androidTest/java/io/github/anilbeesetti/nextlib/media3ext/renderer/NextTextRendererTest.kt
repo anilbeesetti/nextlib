@@ -38,7 +38,7 @@ class NextTextRendererTest {
                 renderer.setPlaybackSpeed(1.25f, 1.25f)
                 renderer.syncSpeedMultiplier = 2f
                 assertCues(4_000, "long cue")
-                val progressOnSubtitleClockUs = renderer.delegate.getDurationToProgressUs(OFFSET_US + 5_000_000, 0)
+                val progressOnSubtitleClockUs = renderer.delegate.getDurationToProgressUs(OFFSET_US + 2_000_000, 0)
                 assertTrue(progressOnSubtitleClockUs > 0)
                 assertEquals(progressOnSubtitleClockUs / 2, renderer.getDurationToProgressUs(OFFSET_US + 4_000_000, 0))
             }
@@ -54,10 +54,10 @@ class NextTextRendererTest {
         renderer.syncSpeedMultiplier = 0.5f
         renderer.syncOffsetMilliseconds = 1_000
         assertCues(0)
-        assertCues(3_998)
-        assertCues(4_000, "first")
-        assertCues(7_998, "first")
-        assertCues(8_000)
+        assertCues(2_998)
+        assertCues(3_000, "first")
+        assertCues(6_998, "first")
+        assertCues(7_000)
         renderer.syncSpeedMultiplier = 1.5f
         renderer.syncOffsetMilliseconds = -500
         assertCues(8_000)
@@ -66,8 +66,9 @@ class NextTextRendererTest {
         assertCues(8_000, "second")
         renderer.syncOffsetMilliseconds = 2_500
         assertCues(8_000, "first")
-        assertCues(11_000)
-        assertCues(13_000, "second")
+        assertCues(10_498)
+        assertCues(10_500, "second")
+        assertCues(14_500)
     }
 
     @Test fun rewindRestoresOverlappingCuesAndLeavesEndedCuesCleared() = withRenderer(

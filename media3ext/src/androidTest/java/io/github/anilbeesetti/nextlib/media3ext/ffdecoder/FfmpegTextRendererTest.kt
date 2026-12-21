@@ -534,8 +534,8 @@ class FfmpegTextRendererTest {
             renderer.syncSpeedMultiplier = 0.5f
             renderer.render(13_000_000, 0)
             assertTrue("Reducing speed must also hide the future bitmap", cues.isEmpty())
-            renderUntil(renderer, 26_000_000) { cues.isNotEmpty() }
-            renderer.render(30_000_000, 0)
+            renderUntil(renderer, 23_000_000) { cues.isNotEmpty() }
+            renderer.render(27_000_000, 0)
             assertTrue("The queued clear must still apply", cues.isEmpty())
         } finally {
             renderer.stop(); renderer.disable(); renderer.reset(); renderer.release()
