@@ -3,6 +3,7 @@ package io.github.anilbeesetti.nextlib.media3ext.renderer
 import android.os.Looper
 import androidx.media3.common.C
 import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
@@ -21,29 +22,69 @@ class NextTextRenderer(
     val delegate: TextRenderer = TextRenderer(output, outputLooper, decoderFactory)
 ): Renderer by delegate, OffsetRenderer() {
 
+    private var streamOffsetUs = 0L
+    private var lastPositionUs = C.TIME_UNSET
+    private var cueStream: ReplayableCueStream? = null
+
     override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
-        val finalPositionUs = getOffsetAdjustedPositionUs(positionUs - streamOffsetUs) + streamOffsetUs
-        delegate.render(finalPositionUs, elapsedRealtimeUs)
+        val adjustedPositionUs = getOffsetAdjustedPositionUs(positionUs - streamOffsetUs)
+        if (lastPositionUs != C.TIME_UNSET && adjustedPositionUs < lastPositionUs) {
+            cueStream?.let { stream ->
+                stream.rewind(adjustedPositionUs)
+                // The cue resolver discards past events. Replay them through a fresh resolver.
+                val streamWasFinal = delegate.isCurrentStreamFinal
+                delegate.resetPosition(adjustedPositionUs + streamOffsetUs, false)
+                if (streamWasFinal) delegate.setCurrentStreamFinal()
+            }
+        }
+        lastPositionUs = adjustedPositionUs
+        delegate.render(adjustedPositionUs + streamOffsetUs, elapsedRealtimeUs)
     }
 
-    private var streamOffsetUs = 0L
+    // ExoPlayer compares the renderer's stream with the period's original stream.
+    override fun getStream(): SampleStream? = cueStream?.source ?: delegate.stream
 
     override fun enable(configuration: RendererConfiguration, formats: Array<Format>, stream: SampleStream,
         positionUs: Long, joining: Boolean, mayRenderStartOfStream: Boolean, startPositionUs: Long,
         offsetUs: Long, mediaPeriodId: MediaSource.MediaPeriodId) {
         streamOffsetUs = offsetUs
-        delegate.enable(configuration, formats, stream, positionUs, joining, mayRenderStartOfStream,
+        lastPositionUs = C.TIME_UNSET
+        val rendererStream = wrapCueStream(stream, formats)
+        delegate.enable(configuration, formats, rendererStream, positionUs, joining, mayRenderStartOfStream,
             startPositionUs, offsetUs, mediaPeriodId)
     }
 
     override fun replaceStream(formats: Array<Format>, stream: SampleStream,
         startPositionUs: Long, offsetUs: Long, mediaPeriodId: MediaSource.MediaPeriodId) {
         streamOffsetUs = offsetUs
-        delegate.replaceStream(formats, stream, startPositionUs, offsetUs, mediaPeriodId)
+        lastPositionUs = C.TIME_UNSET
+        delegate.replaceStream(formats, wrapCueStream(stream, formats), startPositionUs, offsetUs, mediaPeriodId)
+    }
+
+    private fun wrapCueStream(stream: SampleStream, formats: Array<Format>): SampleStream {
+        cueStream = if (formats.firstOrNull()?.sampleMimeType == MimeTypes.APPLICATION_MEDIA3_CUES) {
+            ReplayableCueStream(stream, formats.first())
+        } else {
+            null
+        }
+        return cueStream ?: stream
+    }
+
+    override fun resetPosition(positionUs: Long, sampleStreamIsResetToKeyFrame: Boolean) {
+        cueStream?.clear()
+        lastPositionUs = C.TIME_UNSET
+        delegate.resetPosition(positionUs, sampleStreamIsResetToKeyFrame)
+    }
+
+    override fun disable() {
+        delegate.disable()
+        cueStream = null
+        lastPositionUs = C.TIME_UNSET
     }
 
     override fun release() {
         delegate.release()
+        cueStream = null
     }
 }
 

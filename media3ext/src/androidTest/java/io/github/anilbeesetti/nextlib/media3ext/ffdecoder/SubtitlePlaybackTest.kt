@@ -25,6 +25,54 @@ import org.junit.Test
 /** Real extractors, media sources, renderer selection and seek/track lifecycle on an Android device. */
 @UnstableApi
 class SubtitlePlaybackTest {
+    @Test fun movingSidecarSubtitleClockBackwardRestoresEarlierCue() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.context
+        val outputs = LinkedBlockingQueue<String>()
+        lateinit var player: ExoPlayer
+        instrumentation.runOnMainSync {
+            player = ExoPlayer.Builder(context).setRenderersFactory(NextRenderersFactory(context)).build()
+            player.addListener(object : Player.Listener {
+                override fun onCues(cueGroup: CueGroup) {
+                    outputs.offer(cueGroup.cues.joinToString { it.text.toString() })
+                }
+            })
+            player.setMediaItem(MediaItem.Builder().setUri("asset:///subtitles/video.mp4")
+                .setSubtitleConfigurations(listOf(
+                    MediaItem.SubtitleConfiguration.Builder(Uri.parse("asset:///subtitles/basic.srt"))
+                        .setMimeType(MimeTypes.APPLICATION_SUBRIP)
+                        .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                        .build(),
+                )).build())
+            player.prepare()
+            player.play()
+        }
+        fun awaitCue(text: String, timeoutMs: Long) {
+            val deadline = SystemClock.elapsedRealtime() + timeoutMs
+            val observed = mutableListOf<String>()
+            while (SystemClock.elapsedRealtime() < deadline) {
+                val cue = outputs.poll(50, TimeUnit.MILLISECONDS) ?: continue
+                observed.add(cue)
+                if (cue.startsWith(text)) return
+            }
+            throw AssertionError("Expected cue '$text', received $observed")
+        }
+        try {
+            awaitCue("SRT bold", 12_000)
+            instrumentation.runOnMainSync { player.subtitleSpeed = 1.5f }
+            awaitCue("SRT second cue", 8_000)
+            instrumentation.runOnMainSync { player.subtitleSpeed = 1f }
+            // At 1.5x the second cue arrives at video time 5.33s. At 1x the first lasts until 7s.
+            awaitCue("SRT bold", 1_000)
+            awaitCue("SRT second cue", 4_000)
+            instrumentation.runOnMainSync { player.subtitleDelayMilliseconds = 3_000 }
+            awaitCue("SRT bold", 1_000)
+            awaitCue("SRT second cue", 7_000)
+        } finally {
+            instrumentation.runOnMainSync { player.release() }
+        }
+    }
+
     @Test fun missingVobSubInitializationDoesNotPreventPlaybackInMedia3Mode() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.context

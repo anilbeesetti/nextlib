@@ -67,6 +67,7 @@ open class OffsetRenderer {
      *
      * @see getOffsetAdjustedPositionUs
      */
+    @Volatile
     var syncOffsetMilliseconds: Long = 0L
 
     /**
@@ -104,6 +105,7 @@ open class OffsetRenderer {
      *
      * @see getOffsetAdjustedPositionUs
      */
+    @Volatile
     var syncSpeedMultiplier: Float = 1.0f
         set(value) {
             field = value.coerceIn(0.1f, 10f)
