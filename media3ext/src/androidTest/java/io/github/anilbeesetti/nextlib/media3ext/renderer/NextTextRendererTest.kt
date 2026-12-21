@@ -1,6 +1,7 @@
 package io.github.anilbeesetti.nextlib.media3ext.renderer
 
 import androidx.media3.common.C
+import androidx.media3.common.Flags
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -24,6 +25,28 @@ import org.junit.Test
 
 @UnstableApi
 class NextTextRendererTest {
+    @Test fun delayChangeMakesAnExistingCueImmediatelyDueForRefresh() {
+        Flags.enableFlag(Flags.FLAG_TEXT_RENDERER_DURATION_TO_PROGRESS)
+        try {
+            withRenderer(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE,
+                Sample(2_000, 5_000, "long cue"), Sample(8_000, 2_000, "next cue")) {
+                assertCues(4_000, "long cue")
+                assertTrue(renderer.getDurationToProgressUs(OFFSET_US + 4_000_000, 0) > 0)
+                renderer.syncOffsetMilliseconds = 3_000
+                assertEquals(0L, renderer.getDurationToProgressUs(OFFSET_US + 4_000_000, 0))
+                assertCues(4_000)
+                renderer.setPlaybackSpeed(1.25f, 1.25f)
+                renderer.syncSpeedMultiplier = 2f
+                assertCues(4_000, "long cue")
+                val progressOnSubtitleClockUs = renderer.delegate.getDurationToProgressUs(OFFSET_US + 5_000_000, 0)
+                assertTrue(progressOnSubtitleClockUs > 0)
+                assertEquals(progressOnSubtitleClockUs / 2, renderer.getDurationToProgressUs(OFFSET_US + 4_000_000, 0))
+            }
+        } finally {
+            Flags.resetForTesting()
+        }
+    }
+
     @Test fun combinedDelayAndSpeedRespectCueBoundaries() = withRenderer(
         Format.CUE_REPLACEMENT_BEHAVIOR_MERGE,
         Sample(1_000, 2_000, "first"), Sample(4_000, 2_000, "second"),

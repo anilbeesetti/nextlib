@@ -2,6 +2,8 @@ package io.github.anilbeesetti.nextlib.media3ext.renderer
 
 import android.net.Uri
 import android.os.SystemClock
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -22,6 +24,24 @@ import org.junit.Test
 
 @UnstableApi
 class SubtitleResumeTest {
+    @Test fun positiveDelayDuringPlaybackClearsCueBeforeItsOldEnd() = withPlayer {
+        startAt(10_000)
+        awaitCue(SECOND, 10_000)
+        val outputs = LinkedBlockingQueue<Boolean>()
+        onMain {
+            addListener(object : Player.Listener {
+                override fun onCues(cueGroup: androidx.media3.common.text.CueGroup) {
+                    outputs.offer(cueGroup.cues.isEmpty())
+                }
+            })
+            play()
+        }
+        SystemClock.sleep(150)
+        onMain { subtitleDelayMilliseconds = 3_000 }
+        assertEquals("Moving subtitle time into a gap must promptly clear the visible cue", true,
+            outputs.poll(500, TimeUnit.MILLISECONDS))
+    }
+
     @Test fun resumeWithSlowSpeed() = withPlayer {
         startAt(18_000, speed = 0.5f)
         awaitCue(SECOND, 18_000)

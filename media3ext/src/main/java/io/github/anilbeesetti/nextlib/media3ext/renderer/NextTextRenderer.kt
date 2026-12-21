@@ -30,6 +30,8 @@ class NextTextRenderer(
     private val period = Timeline.Period()
     private var periodId: MediaSource.MediaPeriodId? = null
     private var periodDurationUs = C.TIME_UNSET
+    private var renderedDelayMs = 0L
+    private var renderedSubtitleSpeed = 1f
 
     override fun setTimeline(timeline: Timeline) {
         this.timeline = timeline
@@ -42,7 +44,16 @@ class NextTextRenderer(
         periodDurationUs = if (index == C.INDEX_UNSET) C.TIME_UNSET else timeline.getPeriod(index, period).durationUs
     }
 
+    override fun getDurationToProgressUs(positionUs: Long, elapsedRealtimeUs: Long): Long {
+        if (renderedDelayMs != syncOffsetMilliseconds || renderedSubtitleSpeed != syncSpeedMultiplier) return 0
+        val subtitlePositionUs = getOffsetAdjustedPositionUs(positionUs - streamOffsetUs) + streamOffsetUs
+        val durationUs = delegate.getDurationToProgressUs(subtitlePositionUs, elapsedRealtimeUs)
+        return (durationUs / renderedSubtitleSpeed.toDouble()).toLong()
+    }
+
     override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
+        renderedDelayMs = syncOffsetMilliseconds
+        renderedSubtitleSpeed = syncSpeedMultiplier
         val mediaPositionUs = positionUs - streamOffsetUs
         val stream = cueStream
         if (stream?.hasSidecarTimeline == true && periodDurationUs != C.TIME_UNSET &&
@@ -179,10 +190,10 @@ var ExoPlayer.subtitleDelayMilliseconds: Long
         return textRenderer.syncOffsetMilliseconds
     }
     set(value) {
-        for (i in 0 until rendererCount) {
-            if (getRendererType(i) == C.TRACK_TYPE_TEXT) {
-                (getRenderer(i) as? OffsetRenderer)?.syncOffsetMilliseconds = value
-            }
+        updateSubtitleTiming {
+            val changed = syncOffsetMilliseconds != value
+            syncOffsetMilliseconds = value
+            changed
         }
     }
 
@@ -279,9 +290,23 @@ var ExoPlayer.subtitleSpeed: Float
         return textRenderer.syncSpeedMultiplier
     }
     set(value) {
-        for (i in 0 until rendererCount) {
-            if (getRendererType(i) == C.TRACK_TYPE_TEXT) {
-                (getRenderer(i) as? OffsetRenderer)?.syncSpeedMultiplier = value
-            }
+        updateSubtitleTiming {
+            val previous = syncSpeedMultiplier
+            syncSpeedMultiplier = value
+            previous != syncSpeedMultiplier
         }
     }
+
+@UnstableApi
+private inline fun ExoPlayer.updateSubtitleTiming(update: OffsetRenderer.() -> Boolean) {
+    var changed = false
+    for (index in 0 until rendererCount) {
+        if (getRendererType(index) != C.TRACK_TYPE_TEXT) continue
+        val renderer = getRenderer(index) as? OffsetRenderer ?: continue
+        changed = renderer.update() || changed
+    }
+    if (changed) {
+        // Delivering a message on the playback looper schedules an immediate render pass.
+        createMessage { _, _ -> }.send()
+    }
+}
