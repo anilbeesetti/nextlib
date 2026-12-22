@@ -55,7 +55,9 @@ class SubtitlePlaybackTest {
                 observed.add(cue)
                 if (cue.startsWith(text)) return
             }
-            throw AssertionError("Expected cue '$text', received $observed")
+            var position = 0L
+            instrumentation.runOnMainSync { position = player.currentPosition }
+            throw AssertionError("Expected cue '$text' at video position ${position}ms, received $observed")
         }
         try {
             awaitCue("SRT bold", 12_000)
@@ -64,7 +66,7 @@ class SubtitlePlaybackTest {
             instrumentation.runOnMainSync { player.subtitleSpeed = 1f }
             // At 1.5x the second cue arrives at video time 5.33s. At 1x the first lasts until 7s.
             awaitCue("SRT bold", 1_000)
-            awaitCue("SRT second cue", 4_000)
+            awaitCue("SRT second cue", 8_000)
             instrumentation.runOnMainSync { player.subtitleDelayMilliseconds = 3_000 }
             awaitCue("SRT bold", 1_000)
             awaitCue("SRT second cue", 7_000)

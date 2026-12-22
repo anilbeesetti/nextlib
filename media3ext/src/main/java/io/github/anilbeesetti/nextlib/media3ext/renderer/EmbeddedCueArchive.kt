@@ -19,25 +19,35 @@ import java.util.concurrent.TimeUnit
 /** Retains recently extracted cues before the player discards samples of unselected tracks. */
 @UnstableApi
 internal class EmbeddedCueArchive(
-    private val loadEarlierPackets: ((DataSource.Factory) -> EmbeddedCueArchive?)? = null,
+    private val loadEarlierPackets: ((DataSource.Factory, Int) -> EmbeddedCueArchive?)? = null,
 ) {
-    @Volatile private var earlierPackets: EmbeddedCueArchive? = null
-    private var lookupRequested = false
+    private var earlierPackets: EmbeddedCueArchive? = null
+    private var requestedTrack: Int? = null
+    private var lookupGeneration = 0L
     private var truncated = false
 
     @Synchronized
-    private fun requestLookup(factory: DataSource.Factory) {
+    private fun requestLookup(factory: DataSource.Factory, trackId: Int) {
         val load = loadEarlierPackets ?: return
-        if (lookupRequested) return
-        lookupRequested = true
+        if (requestedTrack == trackId) return
+        requestedTrack = trackId
+        earlierPackets = null
+        val generation = ++lookupGeneration
         try {
             lookupExecutor.execute {
-                earlierPackets = load(factory)
+                if (!isCurrentLookup(generation)) return@execute
+                val archive = load(factory, trackId)
+                synchronized(this) {
+                    if (lookupGeneration == generation) earlierPackets = archive
+                }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
-            lookupRequested = false
+            requestedTrack = null
         }
     }
+
+    @Synchronized
+    private fun isCurrentLookup(generation: Long): Boolean = generation == lookupGeneration
 
     @Synchronized
     fun completeOrNull(): EmbeddedCueArchive? = takeUnless { truncated }
@@ -63,10 +73,14 @@ internal class EmbeddedCueArchive(
         }
     }
 
-    fun wrap(output: ExtractorOutput): ExtractorOutput = object : ExtractorOutput by output {
+    fun wrap(output: ExtractorOutput, selectedTrackId: Int? = null): ExtractorOutput = object : ExtractorOutput by output {
         override fun track(id: Int, type: Int): TrackOutput {
             val target = output.track(id, type)
-            return if (type == C.TRACK_TYPE_TEXT) CueTrackOutput(id, target) else target
+            return if (type == C.TRACK_TYPE_TEXT && (selectedTrackId == null || id == selectedTrackId)) {
+                CueTrackOutput(id, target)
+            } else {
+                target
+            }
         }
     }
 
@@ -162,9 +176,11 @@ internal class EmbeddedCueArchive(
         internal val id: Int,
         internal val requiresContiguousSamples: Boolean,
     ) {
-        fun requestLookup(factory: DataSource.Factory) = this@EmbeddedCueArchive.requestLookup(factory)
+        fun requestLookup(factory: DataSource.Factory) = this@EmbeddedCueArchive.requestLookup(factory, id)
 
-        fun completeSamples(): List<Sample>? = earlierPackets?.samplesFor(id)
+        fun completeSamples(): List<Sample>? = synchronized(this@EmbeddedCueArchive) {
+            if (requestedTrack == id) earlierPackets?.samplesFor(id) else null
+        }
 
         fun samplesBefore(timeUs: Long): List<Sample> = synchronized(this@EmbeddedCueArchive) {
             samples.filter { it.track === this && it.timeUs < timeUs }

@@ -161,7 +161,7 @@ cannot be recovered by the renderer alone; selecting a DVB track after playback 
 advanced may require waiting for the next cue or reopening with the track selected.
 Delay and speed changes can reuse recently decoded cues and extracted subtitle packets.
 For local Matroska files up to 64 MiB, changing timing can also load an independent
-subtitle timeline so resume does not lose access to earlier cues. For larger files and
+timeline for the selected subtitle track so resume does not lose access to earlier cues. For larger files and
 other sources, recovery depends on which packets playback has read. A physical seek can
 invalidate earlier PGS packets when it skips a clear or palette update.
 

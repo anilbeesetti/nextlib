@@ -126,12 +126,13 @@ class NextTextRendererTest {
     ) {
         renderer.setCurrentStreamFinal()
         assertCues(2_000, "first")
-        assertCues(10_000)
+        assertCues(19_500)
         assertTrue(renderer.isEnded)
-        renderer.syncOffsetMilliseconds = 8_000
-        assertCues(10_000, "first")
+        renderer.syncOffsetMilliseconds = 17_500
+        assertCues(19_500, "first")
         assertTrue(renderer.isCurrentStreamFinal)
-        assertCues(18_000)
+        renderer.syncOffsetMilliseconds = 0
+        assertCues(19_500)
         assertTrue(renderer.isEnded)
     }
 
@@ -197,6 +198,37 @@ class NextTextRendererTest {
         assertTrue(track.samplesBefore(Long.MAX_VALUE).isEmpty())
     }
 
+    @Test fun unselectedTracksCannotExhaustTheIndependentArchive() {
+        val archive = EmbeddedCueArchive()
+        lateinit var selectedFormat: Format
+        val output = archive.wrap(object : ExtractorOutput {
+            override fun track(id: Int, type: Int): TrackOutput = object : ForwardingTrackOutput(DiscardingTrackOutput()) {
+                override fun format(format: Format) {
+                    if (id == 2) selectedFormat = format
+                }
+            }
+            override fun endTracks() = Unit
+            override fun seekMap(seekMap: SeekMap) = Unit
+        }, selectedTrackId = 2)
+        val format = Format.Builder().setSampleMimeType(MimeTypes.APPLICATION_PGS).build()
+        val other = output.track(1, C.TRACK_TYPE_TEXT)
+        other.format(format)
+        val selected = output.track(2, C.TRACK_TYPE_TEXT)
+        selected.format(format)
+
+        val packet = byteArrayOf(42)
+        selected.sampleData(ParsableByteArray(packet), packet.size)
+        selected.sampleMetadata(1_000, C.BUFFER_FLAG_KEY_FRAME, packet.size, 0, null)
+        repeat(4_096) { index ->
+            other.sampleData(ParsableByteArray(packet), packet.size)
+            other.sampleMetadata(index.toLong(), C.BUFFER_FLAG_KEY_FRAME, packet.size, 0, null)
+        }
+
+        assertSame(archive, archive.completeOrNull())
+        val track = selectedFormat.customData as EmbeddedCueArchive.Track
+        assertEquals(1_000L, track.samplesBefore(Long.MAX_VALUE).single().timeUs)
+    }
+
     private fun archivedSample(mime: String, sample: Sample): Pair<EmbeddedCueArchive, Format> {
         lateinit var recordedFormat: Format
         val archive = EmbeddedCueArchive()
@@ -236,7 +268,7 @@ class NextTextRendererTest {
     private class RendererFixture(behavior: Int, samples: List<Sample>, signalEndOfStream: Boolean) {
         val format = Format.Builder().setSampleMimeType(MimeTypes.APPLICATION_MEDIA3_CUES)
             .setCueReplacementBehavior(behavior).build()
-        val timeline = SinglePeriodTimeline(10_000_000, true, false, false, null, MediaItem.EMPTY)
+        val timeline = SinglePeriodTimeline(20_000_000, true, false, false, null, MediaItem.EMPTY)
         private var visibleCues = emptyList<String>()
         val renderer = NextTextRenderer(object : TextOutput {
             override fun onCues(cueGroup: CueGroup) {

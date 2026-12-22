@@ -26,7 +26,7 @@ internal class ReplayableCueStream(
     private var renderPositionUs = 0L
     private var archiveNeedsIndex = true
     private var lastReadTimeUs = C.TIME_UNSET
-    private var sidecarEnded = false
+    private var endedAtVideoBoundary = false
     private var sidecarSnapshot: List<CuesWithTiming>? = null
     private var sidecarSamples: Iterator<CuesWithTiming>? = null
     private var nextSidecarSample: CuesWithTiming? = null
@@ -53,18 +53,20 @@ internal class ReplayableCueStream(
         return track.samplesBefore(positionUs + 1).isNotEmpty()
     }
 
-    val hasIndependentTimeline: Boolean get() = hasSidecarTimeline || completeArchive != null
-
     val hasSidecarTimeline: Boolean get() = format.customData is SidecarCueTimeline
 
     fun setRenderPosition(positionUs: Long) {
         renderPositionUs = positionUs
     }
 
-    fun endSidecar(): Boolean {
-        if (sidecarEnded) return false
-        sidecarEnded = true
+    fun endAtVideoBoundary(): Boolean {
+        if (endedAtVideoBoundary) return false
+        endedAtVideoBoundary = true
         return true
+    }
+
+    fun resetVideoBoundary() {
+        endedAtVideoBoundary = false
     }
 
     fun seekTo(positionUs: Long) {
@@ -105,14 +107,14 @@ internal class ReplayableCueStream(
         sidecarSamples = null
         sidecarSnapshot = null
         nextSidecarSample = null
-        sidecarEnded = false
+        resetVideoBoundary()
     }
 
     override fun isReady() = replay.isNotEmpty() || completeArchive != null ||
         sidecarSnapshot != null || source.isReady
 
     override fun readData(holder: FormatHolder, buffer: DecoderInputBuffer, readFlags: Int): Int {
-        if (sidecarEnded && readFlags and SampleStream.FLAG_REQUIRE_FORMAT == 0) {
+        if (endedAtVideoBoundary && readFlags and SampleStream.FLAG_REQUIRE_FORMAT == 0) {
             buffer.setFlags(C.BUFFER_FLAG_END_OF_STREAM)
             return C.RESULT_BUFFER_READ
         }

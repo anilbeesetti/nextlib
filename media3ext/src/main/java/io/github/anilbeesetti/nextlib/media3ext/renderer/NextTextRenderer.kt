@@ -65,11 +65,11 @@ class NextTextRenderer(
         val stream = cueStream
         val archiveLoaded = stream?.updateArchive(embeddedDataSources,
             syncOffsetMilliseconds != 0L || syncSpeedMultiplier != 1f) == true
-        if (stream?.hasIndependentTimeline == true && periodDurationUs != C.TIME_UNSET &&
+        if (stream != null && periodDurationUs != C.TIME_UNSET &&
             mediaPositionUs >= periodDurationUs
         ) {
             // Let Media3 see EOS at the video end even when the adjusted subtitle clock lags.
-            if (stream.endSidecar()) {
+            if (stream.endAtVideoBoundary()) {
                 val streamWasFinal = delegate.isCurrentStreamFinal
                 delegate.resetPosition(positionUs, true)
                 if (streamWasFinal) delegate.setCurrentStreamFinal()

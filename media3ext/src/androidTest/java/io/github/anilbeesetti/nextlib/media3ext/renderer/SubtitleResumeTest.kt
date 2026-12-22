@@ -172,6 +172,26 @@ class SubtitleResumeTest {
         awaitCue("WebVTT green positioned\nbold & underlined, WebVTT overlapping cue", 18_000)
     }
 
+    @Test fun delayedEmbeddedTextWithoutArchiveEndsWithVideo() = withPlayer(
+        useFfmpegExtraction = true, embeddedFile = "basic.srt.mkv", clipEndMs = 3_000,
+    ) {
+        startAt(1_000, delay = 10_000)
+        onMain { play() }
+        awaitState(Player.STATE_ENDED)
+        onMain { assertTrue(currentCues.cues.isEmpty()) }
+    }
+
+    @Test fun delayedEmbeddedPgsDoesNotBlockClippedItemTransition() = withPlayer(
+        embeddedFile = "bitmap.sup.mkv", clipEndMs = 3_000,
+    ) {
+        startAt(1_000, delay = 1_000)
+        onMain {
+            addMediaItem(currentMediaItem!!)
+            play()
+        }
+        awaitNextItem()
+    }
+
     @Test fun slowSidecarDoesNotPreventClippedVideoFromEnding() = withPlayer(clipEndMs = 3_000) {
         startAt(1_000, speed = 0.5f, delay = 1_000)
         onMain { play() }
@@ -287,6 +307,20 @@ class SubtitleResumeTest {
                 SystemClock.sleep(25)
             } while (SystemClock.elapsedRealtime() < deadline)
             throw AssertionError("Expected '$expected' at video time ${positionMs}ms, got '$observed', ready=$ready")
+        }
+
+        fun awaitNextItem() {
+            val deadline = SystemClock.elapsedRealtime() + 5_000
+            while (SystemClock.elapsedRealtime() < deadline) {
+                var index = 0
+                onMain {
+                    playerError?.let { throw AssertionError("Playback failed", it) }
+                    index = currentMediaItemIndex
+                }
+                if (index == 1) return
+                SystemClock.sleep(25)
+            }
+            throw AssertionError("Subtitle renderer blocked transition to the second item")
         }
 
         fun awaitState(expected: Int) {

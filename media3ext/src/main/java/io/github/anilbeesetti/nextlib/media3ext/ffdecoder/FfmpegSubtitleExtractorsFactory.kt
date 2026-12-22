@@ -60,8 +60,8 @@ class FfmpegSubtitleExtractorsFactory @JvmOverloads constructor(
                 val subtitleParsers = parsers
                 val matroska = SubtitleMatroskaExtractor(subtitleParsers, matroskaFlags)
                 object : ForwardingExtractor(matroska) {
-                    private val cueArchive = EmbeddedCueArchive { source ->
-                        readLocalSubtitleArchive(uri, source, subtitleParsers, matroskaFlags)
+                    private val cueArchive = EmbeddedCueArchive { source, trackId ->
+                        readLocalSubtitleArchive(uri, source, subtitleParsers, matroskaFlags, trackId)
                     }
 
                     override fun read(input: ExtractorInput, seekPosition: PositionHolder) =
@@ -95,6 +95,7 @@ private fun readLocalSubtitleArchive(
     dataSources: DataSource.Factory,
     parsers: SubtitleParser.Factory,
     flags: Int,
+    trackId: Int,
 ): EmbeddedCueArchive? {
     if (uri.scheme !in setOf("asset", "file", "content")) return null
     val archive = EmbeddedCueArchive()
@@ -104,7 +105,7 @@ private fun readLocalSubtitleArchive(
         override fun endTracks() = Unit
         override fun seekMap(seekMap: SeekMap) = Unit
     }
-    val transcoder = SubtitleTranscodingExtractorOutput(archive.wrap(sink), parsers)
+    val transcoder = SubtitleTranscodingExtractorOutput(archive.wrap(sink, selectedTrackId = trackId), parsers)
     extractor.init(object : ExtractorOutput by transcoder {
         override fun track(id: Int, type: Int): TrackOutput = extractor.wrap(transcoder.track(id, type))
     })

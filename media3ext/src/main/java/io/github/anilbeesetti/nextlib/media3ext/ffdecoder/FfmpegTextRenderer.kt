@@ -71,6 +71,7 @@ class FfmpegTextRenderer private constructor(private val renderer: NativeRendere
     }
 
     override fun resetPosition(positionUs: Long, sampleStreamIsResetToKeyFrame: Boolean) {
+        (renderer.stream as? ReplayableCueStream)?.resetVideoBoundary()
         renderer.seekPositionUs = getOffsetAdjustedPositionUs(positionUs - renderer.offsetUs) + renderer.offsetUs
         renderer.resetPosition(positionUs, sampleStreamIsResetToKeyFrame)
     }
@@ -112,6 +113,7 @@ class FfmpegTextRenderer private constructor(private val renderer: NativeRendere
         private var initializationFailed = false
         private var pending = false
         private var inputEnded = false
+        private var replayWorkPending = false
         private var outputEnded = false
         private var width = 1280
         private var height = 720
@@ -123,6 +125,9 @@ class FfmpegTextRenderer private constructor(private val renderer: NativeRendere
 
         override fun getName() = "FfmpegTextRenderer"
         override fun isReady() = true
+        override fun getDurationToProgressUs(positionUs: Long, elapsedRealtimeUs: Long): Long =
+            if (replayWorkPending) 10_000 else super.getDurationToProgressUs(positionUs, elapsedRealtimeUs)
+
         override fun isEnded() = outputEnded
 
         override fun supportsFormat(format: Format): Int {
@@ -198,12 +203,20 @@ class FfmpegTextRenderer private constructor(private val renderer: NativeRendere
             pending = false
             inputEnded = false
             outputEnded = false
+            replayWorkPending = false
         }
 
         override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
+            replayWorkPending = false
             // The video clock can stop here. Delayed/slowed subtitles must not hold EOS open.
-            if (isCurrentStreamFinal && streamEndPositionUs != C.TIME_UNSET &&
+            val replay = stream as? ReplayableCueStream
+            if ((isCurrentStreamFinal || replay != null) && streamEndPositionUs != C.TIME_UNSET &&
                 playbackPositionUs - streamOffsetUs >= streamEndPositionUs) {
+                if (replay != null && !hasReadStreamToEnd()) {
+                    replay.endAtVideoBoundary()
+                    input.clear()
+                    readSource(holder, input, 0)
+                }
                 if (!outputEnded) updateOutput(emptyList(), playbackPositionUs)
                 outputEnded = true
                 return
@@ -233,7 +246,11 @@ class FfmpegTextRenderer private constructor(private val renderer: NativeRendere
                 if (pending && input.timeUs <= positionUs + 1_000_000) {
                     decodePendingSample()
                 }
-                if (pending || inputEnded) break
+                if (pending || inputEnded) {
+                    replayWorkPending = pending && input.timeUs <= positionUs + 1_000_000
+                    break
+                }
+                replayWorkPending = sample == 99
             }
             decoder?.let {
                 it.render(positionUs, width, height)?.let { cues -> updateOutput(cues, positionUs) }
