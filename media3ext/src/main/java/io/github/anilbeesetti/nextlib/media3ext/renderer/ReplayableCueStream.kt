@@ -4,6 +4,7 @@ import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
 import androidx.media3.decoder.DecoderInputBuffer
 import androidx.media3.exoplayer.FormatHolder
 import androidx.media3.exoplayer.source.SampleStream
@@ -31,6 +32,28 @@ internal class ReplayableCueStream(
     private var nextSidecarSample: CuesWithTiming? = null
     private val encoder = CueEncoder()
     private val replaysRawPgs = format.sampleMimeType == MimeTypes.APPLICATION_PGS
+
+    private var completeArchive: List<EmbeddedCueArchive.Sample>? = null
+
+    fun updateArchive(factory: DataSource.Factory?, timingActive: Boolean): Boolean {
+        if (completeArchive != null) return false
+        val track = format.customData as? EmbeddedCueArchive.Track ?: return false
+        if (timingActive && factory != null) track.requestLookup(factory)
+        val samples = track.completeSamples() ?: return false
+        if (samples.isEmpty()) return false
+        completeArchive = samples
+        archiveNeedsIndex = true
+        return true
+    }
+
+    fun canReplayBefore(positionUs: Long): Boolean {
+        val firstComplete = completeArchive?.firstOrNull()
+        if (firstComplete != null && firstComplete.timeUs <= positionUs) return true
+        val track = format.customData as? EmbeddedCueArchive.Track ?: return false
+        return track.samplesBefore(positionUs + 1).isNotEmpty()
+    }
+
+    val hasIndependentTimeline: Boolean get() = hasSidecarTimeline || completeArchive != null
 
     val hasSidecarTimeline: Boolean get() = format.customData is SidecarCueTimeline
 
@@ -85,7 +108,8 @@ internal class ReplayableCueStream(
         sidecarEnded = false
     }
 
-    override fun isReady() = replay.isNotEmpty() || sidecarSnapshot != null || source.isReady
+    override fun isReady() = replay.isNotEmpty() || completeArchive != null ||
+        sidecarSnapshot != null || source.isReady
 
     override fun readData(holder: FormatHolder, buffer: DecoderInputBuffer, readFlags: Int): Int {
         if (sidecarEnded && readFlags and SampleStream.FLAG_REQUIRE_FORMAT == 0) {
@@ -95,7 +119,11 @@ internal class ReplayableCueStream(
         val sidecar = (format.customData as? SidecarCueTimeline)?.cues
         if (sidecar != null) return readSidecar(sidecar, holder, buffer, readFlags)
         val archive = format.customData as? EmbeddedCueArchive.Track
-        if (archiveNeedsIndex && archive != null && readFlags and SampleStream.FLAG_REQUIRE_FORMAT == 0) {
+        val complete = completeArchive
+        if (archiveNeedsIndex && complete != null) {
+            indexHistory(renderPositionUs, complete)
+            archiveNeedsIndex = false
+        } else if (archiveNeedsIndex && archive != null && readFlags and SampleStream.FLAG_REQUIRE_FORMAT == 0) {
             sourcePeek.clear()
             val result = source.readData(holder, sourcePeek, SampleStream.FLAG_PEEK or SampleStream.FLAG_OMIT_SAMPLE_DATA)
             if (result == C.RESULT_FORMAT_READ) {
@@ -127,6 +155,10 @@ internal class ReplayableCueStream(
             if (readFlags and SampleStream.FLAG_PEEK == 0) replay.removeFirst()
             return C.RESULT_BUFFER_READ
         }
+        if (complete != null && readFlags and SampleStream.FLAG_REQUIRE_FORMAT == 0) {
+            buffer.setFlags(C.BUFFER_FLAG_END_OF_STREAM)
+            return C.RESULT_BUFFER_READ
+        }
         val result = source.readData(holder, buffer, readFlags)
         if (result == C.RESULT_FORMAT_READ) {
             updateFormat(holder)
@@ -153,7 +185,10 @@ internal class ReplayableCueStream(
 
     private fun updateFormat(holder: FormatHolder) {
         val newFormat = checkNotNull(holder.format)
-        if (format != newFormat) clear()
+        if (format != newFormat) {
+            completeArchive = null
+            clear()
+        }
         format = newFormat
     }
 

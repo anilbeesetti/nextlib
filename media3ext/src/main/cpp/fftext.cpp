@@ -39,6 +39,7 @@ struct TextContext {
     const BitmapSubtitle *current = nullptr;
     std::deque<std::unique_ptr<BitmapSubtitle>> bitmaps;
     size_t bitmapBytes = 0;
+    bool evictedBitmapEvents = false;
 
     ~TextContext() {
         avcodec_free_context(&codec);
@@ -280,6 +281,7 @@ JNI_METHOD(nativeRender)(JNIEnv *env, jobject, jlong handle, jlong time, jint wi
                                   context->bitmapBytes > MAX_BITMAP_HISTORY_BYTES)) {
                 context->bitmapBytes -= context->bitmaps.front()->bytes;
                 context->bitmaps.pop_front();
+                context->evictedBitmapEvents = true;
                 --earlier;
             }
         }
@@ -366,6 +368,13 @@ extern "C" JNIEXPORT jlong JNICALL
 JNI_METHOD(nativeEndTimeMs)(JNIEnv *, jobject, jlong handle) {
     auto *context = reinterpret_cast<TextContext *>(handle);
     return context ? context->end : 0;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+JNI_METHOD(nativeNeedsEarlierBitmap)(JNIEnv *, jobject, jlong handle, jlong timeMs) {
+    auto *context = reinterpret_cast<TextContext *>(handle);
+    return context && context->evictedBitmapEvents && !context->bitmaps.empty()
+        && timeMs < context->bitmaps.front()->start;
 }
 
 extern "C" JNIEXPORT void JNICALL

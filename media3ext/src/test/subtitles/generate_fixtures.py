@@ -115,6 +115,11 @@ ffmpeg('-i', out / 'video.mp4', '-map', '0:v', '-c:v', 'libvpx-vp9',
 for file, codec in [('styled.ass', 'copy'), ('legacy.ssa', 'ass'), ('basic.srt', 'copy'), ('styled.vtt', 'copy'), ('bitmap.sup', 'copy')]:
     ffmpeg('-i', out / 'video.mp4', '-i', out / file, '-map', '0', '-map', '1:0', '-c', 'copy', '-c:s', codec,
            '-metadata:s:s:0', 'language=eng', '-disposition:s:0', 'default', out / (file + '.mkv'))
+# A cold resume skips the clusters containing the first cues.
+for file in ('basic.srt', 'bitmap.sup'):
+    ffmpeg('-stream_loop', 7, '-i', out / 'video.mp4', '-i', out / file,
+           '-map', '0', '-map', '1:0', '-c', 'copy',
+           '-metadata:s:s:0', 'language=eng', '-disposition:s:0', 'default', out / ('cold-' + file + '.mkv'))
 ffmpeg('-i', out / 'video.mp4', '-i', out / 'styled.vtt', '-map', '0:v', '-map', '1:0',
        '-c:v', 'libvpx-vp9', '-deadline', 'realtime', '-cpu-used', '8', '-c:s', 'copy',
        '-metadata:s:s:0', 'language=eng', '-disposition:s:0', 'default', out / 'styled.vtt.webm')

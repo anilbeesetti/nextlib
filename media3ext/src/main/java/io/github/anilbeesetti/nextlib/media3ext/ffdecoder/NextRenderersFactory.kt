@@ -156,7 +156,9 @@ open class NextRenderersFactory(context: Context) : DefaultRenderersFactory(cont
         out: ArrayList<Renderer>,
     ) {
         out.add(FfmpegTextRenderer(context, output, outputLooper))
-        out.add(NextTextRenderer(output, outputLooper))
+        out.add(NextTextRenderer(output, outputLooper).apply {
+            embeddedDataSources = androidx.media3.datasource.DefaultDataSource.Factory(context)
+        })
     }
 
     companion object {

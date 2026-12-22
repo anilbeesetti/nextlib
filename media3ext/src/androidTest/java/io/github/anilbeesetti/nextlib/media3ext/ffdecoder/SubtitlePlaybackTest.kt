@@ -149,6 +149,21 @@ class SubtitlePlaybackTest {
             } while (SystemClock.elapsedRealtime() < deadline)
             throw AssertionError("$description did not select a subtitle track")
         }
+        fun awaitCurrentCue(description: String, textExpected: Boolean) {
+            val deadline = SystemClock.elapsedRealtime() + 12_000
+            do {
+                error.get()?.let { throw AssertionError(description, it) }
+                var matched = false
+                instrumentation.runOnMainSync {
+                    matched = player.currentCues.cues.any {
+                        if (textExpected) !it.text.isNullOrBlank() else it.bitmap != null
+                    }
+                }
+                if (matched) return
+                SystemClock.sleep(25)
+            } while (SystemClock.elapsedRealtime() < deadline)
+            throw AssertionError("$description did not render the expected subtitle type")
+        }
         val cases = listOf(
             "styled.ass.mkv" to null,
             "video.mp4" to "styled.ass",
@@ -179,14 +194,11 @@ class SubtitlePlaybackTest {
                         player.prepare()
                         player.play()
                     }
-                    val cue = awaitCues(description, empty = false).first()
-                    if (isAss && mode == SubtitleRenderingMode.MEDIA3) {
-                        assertTrue("$description rendered no ASS text", !cue.text.isNullOrBlank())
-                    } else {
-                        assertNotNull("$description rendered no bitmap", cue.bitmap)
-                    }
                     if (mode == SubtitleRenderingMode.MEDIA3) {
                         assertEquals(description, MimeTypes.APPLICATION_MEDIA3_CUES, awaitSelectedTextMime(description))
+                    }
+                    awaitCurrentCue(description, textExpected = isAss && mode == SubtitleRenderingMode.MEDIA3)
+                    if (mode == SubtitleRenderingMode.MEDIA3) {
                         instrumentation.runOnMainSync {
                             outputs.clear()
                             player.pause()

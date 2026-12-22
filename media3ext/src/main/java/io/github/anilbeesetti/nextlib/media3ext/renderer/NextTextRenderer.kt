@@ -6,6 +6,7 @@ import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.RendererConfiguration
@@ -22,6 +23,8 @@ class NextTextRenderer(
     decoderFactory: SubtitleDecoderFactory = SubtitleDecoderFactory.DEFAULT,
     val delegate: TextRenderer = TextRenderer(output, outputLooper, decoderFactory)
 ): Renderer by delegate, OffsetRenderer() {
+
+    internal var embeddedDataSources: DataSource.Factory? = null
 
     private var streamOffsetUs = 0L
     private var lastPositionUs = C.TIME_UNSET
@@ -60,7 +63,9 @@ class NextTextRenderer(
         renderedSubtitleSpeed = syncSpeedMultiplier
         val mediaPositionUs = positionUs - streamOffsetUs
         val stream = cueStream
-        if (stream?.hasSidecarTimeline == true && periodDurationUs != C.TIME_UNSET &&
+        val archiveLoaded = stream?.updateArchive(embeddedDataSources,
+            syncOffsetMilliseconds != 0L || syncSpeedMultiplier != 1f) == true
+        if (stream?.hasIndependentTimeline == true && periodDurationUs != C.TIME_UNSET &&
             mediaPositionUs >= periodDurationUs
         ) {
             // Let Media3 see EOS at the video end even when the adjusted subtitle clock lags.
@@ -75,7 +80,7 @@ class NextTextRenderer(
         }
         val adjustedPositionUs = getOffsetAdjustedPositionUs(mediaPositionUs)
         val movedBackward = lastPositionUs != C.TIME_UNSET && adjustedPositionUs < lastPositionUs
-        if (stream != null && (movedBackward || timingChanged)) {
+        if (stream != null && (movedBackward || timingChanged || archiveLoaded)) {
             stream.seekTo(adjustedPositionUs)
             val streamWasFinal = delegate.isCurrentStreamFinal
             // This reset moves only the subtitle clock, so keep the real sample cursor.

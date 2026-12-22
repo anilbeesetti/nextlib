@@ -104,6 +104,26 @@ class SubtitleResumeTest {
         awaitCue("", 23_000)
     }
 
+    @Test fun coldEmbeddedSrtGetsEarlierCueWithoutMovingVideo() =
+        withPlayer(embeddedFile = "cold-basic.srt.mkv") {
+            startAt(144_000)
+            awaitCue("", 144_000)
+            onMain { subtitleDelayMilliseconds = 142_000 }
+            awaitCue(FIRST, 144_000)
+            onMain { subtitleDelayMilliseconds = 135_000 }
+            awaitCue(SECOND, 144_000)
+        }
+
+    @Test fun coldEmbeddedPgsGetsEarlierBitmapWithoutMovingVideo() =
+        withPlayer(embeddedFile = "cold-bitmap.sup.mkv") {
+            startAt(144_000)
+            awaitCue("", 144_000)
+            onMain { subtitleDelayMilliseconds = 142_000 }
+            awaitCue("bitmap", 144_000)
+            onMain { subtitleDelayMilliseconds = 137_500 }
+            awaitCue("", 144_000)
+        }
+
     @Test fun embeddedSrtShowsEarlierCueWhenEnabledAfterSeek() = withPlayer(embeddedFile = "basic.srt.mkv") {
         setTextEnabled(false)
         startAt(0)
@@ -218,7 +238,7 @@ class SubtitleResumeTest {
             instrumentation.runOnMainSync {
                 val defaultFactory = DefaultMediaSourceFactory(context, FfmpegSubtitleExtractorsFactory())
                     .setDataSourceFactory(dataSources)
-                val sourceFactory = if (clipEndMs != null || embeddedFile == "bitmap.sup.mkv") {
+                val sourceFactory = if (clipEndMs != null || embeddedFile?.endsWith("bitmap.sup.mkv") == true) {
                     defaultFactory.withFfmpegSubtitles(dataSources)
                 } else {
                     defaultFactory.withSeekableSubtitles(dataSources)

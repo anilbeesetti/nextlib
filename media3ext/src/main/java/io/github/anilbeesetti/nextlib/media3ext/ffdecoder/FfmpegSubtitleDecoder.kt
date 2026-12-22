@@ -95,6 +95,8 @@ internal class FfmpegSubtitleDecoder(context: Context, format: Format, fontsDire
 
     fun endTimeUs(): Long = nativeEndTimeMs(handle) * 1000
 
+    fun needsEarlierBitmap(timeUs: Long): Boolean = nativeNeedsEarlierBitmap(handle, timeUs / 1000)
+
     override fun close() {
         if (handle != 0L) nativeRelease(handle)
         handle = 0
@@ -105,5 +107,6 @@ internal class FfmpegSubtitleDecoder(context: Context, format: Format, fontsDire
     private external fun nativeRender(handle: Long, timeMs: Long, width: Int, height: Int, frame: IntArray): Bitmap?
     private external fun nativeEndTimeMs(handle: Long): Long
     private external fun nativeInvalidateOutput(handle: Long)
+    private external fun nativeNeedsEarlierBitmap(handle: Long, timeMs: Long): Boolean
     private external fun nativeRelease(handle: Long)
 }

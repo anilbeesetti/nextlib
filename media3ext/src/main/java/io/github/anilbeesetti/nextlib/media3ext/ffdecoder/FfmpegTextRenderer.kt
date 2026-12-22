@@ -10,6 +10,7 @@ import androidx.media3.common.text.Cue
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.Log
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.decoder.DecoderInputBuffer
 import androidx.media3.exoplayer.BaseRenderer
 import androidx.media3.exoplayer.ExoPlayer
@@ -41,11 +42,13 @@ class FfmpegTextRenderer private constructor(private val renderer: NativeRendere
     internal constructor(context: Context, output: TextOutput, outputLooper: Looper?, createDecoder: (Format) -> FfmpegSubtitleDecoder) :
         this(NativeRenderer(context.applicationContext, output, outputLooper, null, createDecoder))
 
+    private val embeddedDataSources by lazy { DefaultDataSource.Factory(renderer.context) }
     private var lastDelayMs = 0L
     private var lastSpeed = 1f
 
     override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
-        if (lastDelayMs != syncOffsetMilliseconds || lastSpeed != syncSpeedMultiplier) {
+        val timingChanged = lastDelayMs != syncOffsetMilliseconds || lastSpeed != syncSpeedMultiplier
+        if (timingChanged) {
             renderer.invalidateOutput()
             lastDelayMs = syncOffsetMilliseconds
             lastSpeed = syncSpeedMultiplier
@@ -54,6 +57,15 @@ class FfmpegTextRenderer private constructor(private val renderer: NativeRendere
         val offset = renderer.offsetUs
         val mediaPositionUs = positionUs - offset
         val subtitlePositionUs = getOffsetAdjustedPositionUs(mediaPositionUs)
+        val cueStream = renderer.stream as? ReplayableCueStream
+        if (cueStream != null) {
+            val loaded = cueStream.updateArchive(embeddedDataSources, lastDelayMs != 0L || lastSpeed != 1f)
+            val needsEarlierBitmap = timingChanged && renderer.needsEarlierBitmap(subtitlePositionUs + offset)
+            if (loaded || (needsEarlierBitmap && cueStream.canReplayBefore(subtitlePositionUs))) {
+                cueStream.seekTo(subtitlePositionUs)
+                renderer.restartFromArchive()
+            }
+        }
         renderer.playbackPositionUs = positionUs
         renderer.render(subtitlePositionUs + offset, elapsedRealtimeUs)
     }
@@ -167,6 +179,12 @@ class FfmpegTextRenderer private constructor(private val renderer: NativeRendere
         }
 
         fun invalidateOutput() { decoder?.invalidateOutput() }
+
+        fun needsEarlierBitmap(positionUs: Long): Boolean = decoder?.needsEarlierBitmap(positionUs) == true
+
+        fun restartFromArchive() {
+            resetDecoder()
+        }
 
         private fun resetDecoder() {
             // A detached initializer owns its eventual result; never block playback to cancel it.
