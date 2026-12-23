@@ -2,7 +2,7 @@
 androidCompileSdk = "37"
 agp = "9.5.3"
 kotlin = "2.5.0"
-androidxMedia3 = "1.12.0-rc01"
+androidxMedia3 = "1.12.0-rc02"
 junit = "4.13.2"
 checkerQual = "4.5.0"
 googleErrorProne = "2.51.0"
