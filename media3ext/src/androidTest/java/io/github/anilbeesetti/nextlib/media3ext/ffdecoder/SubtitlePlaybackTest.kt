@@ -14,9 +14,11 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.anilbeesetti.nextlib.media3ext.renderer.subtitleDelayMilliseconds
 import io.github.anilbeesetti.nextlib.media3ext.renderer.subtitleSpeed
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
@@ -217,6 +219,46 @@ class SubtitlePlaybackTest {
             }
         } finally {
             instrumentation.runOnMainSync { player.release() }
+        }
+    }
+
+    @Test fun nativeAssSidecarTransformIsCalledByBothFactories() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.context
+        val dataSources = DefaultDataSource.Factory(context)
+        val parsers = DefaultSubtitleParserFactory()
+        val item = MediaItem.Builder().setUri("asset:///subtitles/video.mp4")
+            .setSubtitleConfigurations(listOf(
+                MediaItem.SubtitleConfiguration.Builder(Uri.parse("asset:///subtitles/styled.ass"))
+                    .setMimeType(MimeTypes.TEXT_SSA).setSelectionFlags(C.SELECTION_FLAG_DEFAULT).build(),
+            )).build()
+        for (useFfmpegExtraction in listOf(false, true)) {
+            val transformed = CountDownLatch(1)
+            val transform: (ByteArray) -> ByteArray = { bytes ->
+                transformed.countDown()
+                bytes
+            }
+            lateinit var player: ExoPlayer
+            instrumentation.runOnMainSync {
+                val source = if (useFfmpegExtraction) {
+                    FfmpegMediaSourceFactory(dataSources)
+                        .createMediaSource(item, SubtitleRenderingMode.FFMPEG, parsers, transform)
+                } else {
+                    DefaultMediaSourceFactory(context)
+                        .setDataSourceFactory(dataSources)
+                        .withFfmpegSubtitles(dataSources, parsers, transform)
+                        .createMediaSource(item)
+                }
+                player = ExoPlayer.Builder(context).setRenderersFactory(NextRenderersFactory(context)).build()
+                player.setMediaSource(source)
+                player.prepare()
+            }
+            try {
+                assertTrue("Native ASS transform was not called (FFmpeg: $useFfmpegExtraction)",
+                    transformed.await(12, TimeUnit.SECONDS))
+            } finally {
+                instrumentation.runOnMainSync { player.release() }
+            }
         }
     }
 

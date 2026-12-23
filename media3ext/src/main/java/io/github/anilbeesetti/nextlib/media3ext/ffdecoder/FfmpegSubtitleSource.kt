@@ -5,6 +5,7 @@ import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Timeline
+import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
@@ -37,13 +38,30 @@ import java.io.IOException
  * caching and URI support. Call this after configuring the [DefaultMediaSourceFactory].
  */
 @UnstableApi
-fun DefaultMediaSourceFactory.withFfmpegSubtitles(dataSourceFactory: DataSource.Factory): MediaSource.Factory {
-    val parsers = DefaultSubtitleParserFactory()
-    setSubtitleParserFactory(object : SubtitleParser.Factory by parsers {
+fun DefaultMediaSourceFactory.withFfmpegSubtitles(dataSourceFactory: DataSource.Factory): MediaSource.Factory =
+    withFfmpegSubtitles(dataSourceFactory, DefaultSubtitleParserFactory())
+
+/** Uses [subtitleParserFactory] for formats that are decoded by Media3. */
+@UnstableApi
+fun DefaultMediaSourceFactory.withFfmpegSubtitles(
+    dataSourceFactory: DataSource.Factory,
+    subtitleParserFactory: SubtitleParser.Factory,
+): MediaSource.Factory = withFfmpegSubtitles(dataSourceFactory, subtitleParserFactory, null)
+
+/** [transformAssSidecar] can normalize a complete external ASS script before it is read by libass. */
+@UnstableApi
+fun DefaultMediaSourceFactory.withFfmpegSubtitles(
+    dataSourceFactory: DataSource.Factory,
+    subtitleParserFactory: SubtitleParser.Factory,
+    transformAssSidecar: ((ByteArray) -> ByteArray)?,
+): MediaSource.Factory {
+    setSubtitleParserFactory(object : SubtitleParser.Factory by subtitleParserFactory {
         override fun supportsFormat(format: Format): Boolean =
-            !usesNativeSubtitles(format.sampleMimeType) && parsers.supportsFormat(format)
+            !usesNativeSubtitles(format.sampleMimeType) && subtitleParserFactory.supportsFormat(format)
     })
-    return SidecarMediaSourceFactory(this, dataSourceFactory, useNativeAss = true)
+    return SidecarMediaSourceFactory(
+        this, dataSourceFactory, useNativeAss = true, subtitleParserFactory, transformAssSidecar,
+    )
 }
 
 /** Uses Media3 styling and gives supported sidecars an independently seekable cue timeline. */
@@ -63,6 +81,8 @@ private class SidecarMediaSourceFactory(
     val delegate: DefaultMediaSourceFactory,
     val dataSourceFactory: DataSource.Factory,
     val useNativeAss: Boolean,
+    private val parsers: SubtitleParser.Factory = DefaultSubtitleParserFactory(),
+    private val transformAssSidecar: ((ByteArray) -> ByteArray)? = null,
 ) : MediaSource.Factory by delegate {
     private var loadErrorPolicy: LoadErrorHandlingPolicy? = null
 
@@ -77,7 +97,6 @@ private class SidecarMediaSourceFactory(
 
     override fun createMediaSource(mediaItem: MediaItem): MediaSource {
         val subtitles = mediaItem.localConfiguration?.subtitleConfigurations.orEmpty()
-        val parsers = DefaultSubtitleParserFactory()
         val supported = subtitles.filter { subtitle ->
             isNativeAss(subtitle) || parsers.supportsFormat(subtitle.toFormat())
         }
@@ -86,7 +105,9 @@ private class SidecarMediaSourceFactory(
             .setClippingConfiguration(MediaItem.ClippingConfiguration.UNSET).build()
         val sources = mutableListOf(delegate.createMediaSource(primary))
         for (subtitle in supported) {
-            sources += createSidecarSource(subtitle, dataSourceFactory, isNativeAss(subtitle), loadErrorPolicy)
+            sources += createSidecarSource(
+                subtitle, dataSourceFactory, isNativeAss(subtitle), loadErrorPolicy, parsers, transformAssSidecar,
+            )
         }
         // Preserve the original sidecar configurations in the public player timeline.
         val merged = MergingMediaSource(*sources.toTypedArray())
@@ -111,12 +132,13 @@ internal fun createSidecarSource(
     dataSourceFactory: DataSource.Factory,
     useNativeAss: Boolean,
     loadErrorPolicy: LoadErrorHandlingPolicy? = null,
+    parsers: SubtitleParser.Factory = DefaultSubtitleParserFactory(),
+    transformAssSidecar: ((ByteArray) -> ByteArray)? = null,
 ): MediaSource {
     val format = subtitle.toFormat()
-    val parsers = DefaultSubtitleParserFactory()
     val extractors = ExtractorsFactory {
         arrayOf(
-            if (useNativeAss) AssFileExtractor(format)
+            if (useNativeAss) AssFileExtractor(format, transformAssSidecar)
             else SidecarCueTimeline.extractor(parsers.create(format), format),
         )
     }
@@ -135,11 +157,14 @@ internal fun createSidecarSource(
 
 /** One seekable sample containing the script; libass owns its event timeline. */
 @UnstableApi
-internal class AssFileExtractor(val format: Format) : Extractor {
+internal class AssFileExtractor(
+    private val format: Format,
+    private val transformScript: ((ByteArray) -> ByteArray)? = null,
+) : Extractor {
     private lateinit var track: TrackOutput
     private lateinit var output: ExtractorOutput
     private val script = ByteArrayOutputStream()
-    private var bytesRead = 0
+    private val buffer = ByteArray(8192)
     override fun sniff(input: ExtractorInput) = true
     override fun init(output: ExtractorOutput) {
         this.output = output
@@ -151,27 +176,28 @@ internal class AssFileExtractor(val format: Format) : Extractor {
 
     override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int {
         if (input.length > MAX_SCRIPT_BYTES) throw IOException("ASS script exceeds 16 MiB")
-        val count = track.sampleData({ bytes, offset, length ->
-            input.read(bytes, offset, length).also { if (it > 0) script.write(bytes, offset, it) }
-        }, minOf(8192, MAX_SCRIPT_BYTES + 1 - bytesRead), true)
+        val count = input.read(buffer, 0, minOf(buffer.size, MAX_SCRIPT_BYTES + 1 - script.size()))
         if (count == C.RESULT_END_OF_INPUT) {
             // Without an explicit duration ProgressiveMediaPeriod treats this single sample as
             // 10 ms long, and won't reload it when a subtitle track is re-enabled after that.
-            // Reuse Media3 only to read event times; send the untouched script to libass.
-            val bytes = script.toByteArray()
+            // Reuse Media3 to read event times from the same script sent to libass.
+            val original = script.toByteArray()
+            val bytes = transformScript?.invoke(original) ?: original
+            if (bytes.size > MAX_SCRIPT_BYTES) throw IOException("ASS script exceeds 16 MiB")
             val subtitle = SsaParser().parseToLegacySubtitle(bytes, 0, bytes.size)
             val duration = if (subtitle.eventTimeCount == 0) 0 else subtitle.getEventTime(subtitle.eventTimeCount - 1)
             output.seekMap(IndexSeekMap(longArrayOf(0), longArrayOf(0), duration))
-            track.sampleMetadata(0, C.BUFFER_FLAG_KEY_FRAME, bytesRead, 0, null)
+            track.sampleData(ParsableByteArray(bytes), bytes.size)
+            track.sampleMetadata(0, C.BUFFER_FLAG_KEY_FRAME, bytes.size, 0, null)
             return Extractor.RESULT_END_OF_INPUT
         }
-        bytesRead += count
-        if (bytesRead > MAX_SCRIPT_BYTES) throw IOException("ASS script exceeds 16 MiB")
+        if (script.size() + count > MAX_SCRIPT_BYTES) throw IOException("ASS script exceeds 16 MiB")
+        script.write(buffer, 0, count)
         return Extractor.RESULT_CONTINUE
     }
 
     override fun seek(position: Long, timeUs: Long) {
-        bytesRead = 0; script.reset()
+        script.reset()
     }
     override fun release() = Unit
 

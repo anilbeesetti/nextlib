@@ -13,6 +13,8 @@ import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaExtractor
+import androidx.media3.extractor.text.DefaultSubtitleParserFactory
+import androidx.media3.extractor.text.SubtitleParser
 import java.io.IOException
 
 /** FFmpeg container extraction feeding the existing Media3 audio/video renderers. */
@@ -22,7 +24,23 @@ class FfmpegMediaSourceFactory(private val dataSources: DataSource.Factory) {
         createMediaSource(item, SubtitleRenderingMode.FFMPEG)
 
     /** Applies [subtitleRenderingMode] to embedded and sidecar subtitles in this source. */
-    fun createMediaSource(item: MediaItem, subtitleRenderingMode: SubtitleRenderingMode): MediaSource {
+    fun createMediaSource(item: MediaItem, subtitleRenderingMode: SubtitleRenderingMode): MediaSource =
+        createMediaSource(item, subtitleRenderingMode, DefaultSubtitleParserFactory())
+
+    /** Supplies Media3 parsers for sidecars. Embedded tracks and native ASS keep their own readers. */
+    fun createMediaSource(
+        item: MediaItem,
+        subtitleRenderingMode: SubtitleRenderingMode,
+        sidecarSubtitleParserFactory: SubtitleParser.Factory,
+    ): MediaSource = createMediaSource(item, subtitleRenderingMode, sidecarSubtitleParserFactory, null)
+
+    /** [transformAssSidecar] can normalize external ASS scripts selected for native rendering. */
+    fun createMediaSource(
+        item: MediaItem,
+        subtitleRenderingMode: SubtitleRenderingMode,
+        sidecarSubtitleParserFactory: SubtitleParser.Factory,
+        transformAssSidecar: ((ByteArray) -> ByteArray)?,
+    ): MediaSource {
         require(item.localConfiguration?.drmConfiguration == null) { "FFmpeg extraction does not support DRM" }
         // Media3 1.11 creates the period's DataSource immediately before its extractor, on one thread.
         val pending = ThreadLocal<ReopeningDataSource>()
@@ -42,7 +60,10 @@ class FfmpegMediaSourceFactory(private val dataSources: DataSource.Factory) {
         for (subtitle in subtitles) {
             val useNativeAss = subtitleRenderingMode == SubtitleRenderingMode.FFMPEG &&
                 subtitle.mimeType == MimeTypes.TEXT_SSA
-            sources += createSidecarSource(subtitle, dataSources, useNativeAss)
+            sources += createSidecarSource(
+                subtitle, dataSources, useNativeAss,
+                parsers = sidecarSubtitleParserFactory, transformAssSidecar = transformAssSidecar,
+            )
         }
         val merged = if (sources.size == 1) video else MergingMediaSource(*sources.toTypedArray())
         val clipped = if (item.clippingConfiguration == MediaItem.ClippingConfiguration.UNSET) merged

@@ -13,8 +13,9 @@ fi
 "$compiler" --target=aarch64-linux-android23 -std=c++17 -O2 -static-libstdc++ \
     -Wl,-z,max-page-size=16384 -I"$repo/ffmpeg/output/include/arm64-v8a" \
     "$repo/mediainfo/src/test/cpp/rotation_test.cpp" \
+    "$repo/mediainfo/src/main/cpp/utils.cpp" \
     -L"$repo/ffmpeg/output/lib/arm64-v8a" -lavformat -lavcodec -lavutil -lswscale \
-    -ljnigraphics -o "$build/rotation_test"
+    -ljnigraphics -llog -o "$build/rotation_test"
 device_dir=/data/local/tmp/nextlib-rotation-test
 adb shell mkdir -p "$device_dir"
 adb push "$build/rotation_test" "$repo"/ffmpeg/output/lib/arm64-v8a/*.so "$device_dir/" >/dev/null

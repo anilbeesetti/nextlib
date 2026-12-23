@@ -4,6 +4,10 @@ import android.net.Uri
 import android.os.SystemClock
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import androidx.media3.common.Format
+import androidx.media3.extractor.text.DefaultSubtitleParserFactory
+import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -199,6 +203,26 @@ class SubtitleResumeTest {
         onMain { assertTrue(currentCues.cues.isEmpty()) }
     }
 
+    @Test fun customSidecarParserStillSupportsTimingEdits() {
+        for (useFfmpegExtraction in listOf(false, true)) {
+            val parserCreated = AtomicBoolean()
+            val parsers = DefaultSubtitleParserFactory()
+            val custom = object : SubtitleParser.Factory by parsers {
+                override fun create(format: Format): SubtitleParser {
+                    parserCreated.set(true)
+                    return parsers.create(format)
+                }
+            }
+            withPlayer(useFfmpegExtraction = useFfmpegExtraction, sidecarParsers = custom) {
+                startAt(18_000)
+                awaitCue(FINAL, 18_000)
+                assertTrue("Custom parser was not used (FFmpeg: $useFfmpegExtraction)", parserCreated.get())
+                onMain { subtitleDelayMilliseconds = 9_000 }
+                awaitCue(SECOND, 18_000)
+            }
+        }
+    }
+
     private fun withPlayer(
         useFfmpegExtraction: Boolean = false,
         clipEndMs: Long? = null,
@@ -206,9 +230,10 @@ class SubtitleResumeTest {
         useWebVtt: Boolean = false,
         subtitleUri: Uri? = null,
         embeddedFile: String? = null,
+        sidecarParsers: SubtitleParser.Factory? = null,
         test: PlaybackFixture.() -> Unit,
     ) {
-        val fixture = PlaybackFixture(useFfmpegExtraction, clipEndMs, addMissingSidecar, useWebVtt, subtitleUri, embeddedFile)
+        val fixture = PlaybackFixture(useFfmpegExtraction, clipEndMs, addMissingSidecar, useWebVtt, subtitleUri, embeddedFile, sidecarParsers)
         try {
             fixture.test()
         } finally {
@@ -223,6 +248,7 @@ class SubtitleResumeTest {
         useWebVtt: Boolean,
         subtitleUri: Uri?,
         embeddedFile: String?,
+        private val sidecarParsers: SubtitleParser.Factory?,
     ) {
         private val instrumentation = InstrumentationRegistry.getInstrumentation()
         private val context = instrumentation.context
@@ -258,7 +284,9 @@ class SubtitleResumeTest {
             instrumentation.runOnMainSync {
                 val defaultFactory = DefaultMediaSourceFactory(context, FfmpegSubtitleExtractorsFactory())
                     .setDataSourceFactory(dataSources)
-                val sourceFactory = if (clipEndMs != null || embeddedFile?.endsWith("bitmap.sup.mkv") == true) {
+                val sourceFactory = if (sidecarParsers != null) {
+                    defaultFactory.withFfmpegSubtitles(dataSources, sidecarParsers)
+                } else if (clipEndMs != null || embeddedFile?.endsWith("bitmap.sup.mkv") == true) {
                     defaultFactory.withFfmpegSubtitles(dataSources)
                 } else {
                     defaultFactory.withSeekableSubtitles(dataSources)
@@ -283,7 +311,9 @@ class SubtitleResumeTest {
             subtitleDelayMilliseconds = delay
             if (useFfmpegExtraction) {
                 setMediaSource(
-                    FfmpegMediaSourceFactory(dataSources).createMediaSource(item, SubtitleRenderingMode.MEDIA3),
+                    FfmpegMediaSourceFactory(dataSources).createMediaSource(
+                        item, SubtitleRenderingMode.MEDIA3, sidecarParsers ?: DefaultSubtitleParserFactory(),
+                    ),
                     positionMs,
                 )
             } else {
