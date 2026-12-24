@@ -2,12 +2,19 @@ package io.github.anilbeesetti.nextlib.media3ext.ffdecoder
 
 import android.net.Uri
 import androidx.media3.common.C
+import androidx.media3.common.DataReader
 import androidx.media3.common.Format
 import androidx.media3.common.Metadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.extractor.DefaultExtractorInput
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.DiscardingTrackOutput
+import androidx.media3.extractor.SeekMap
+import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorInput
 import androidx.media3.extractor.ExtractorOutput
 import androidx.media3.extractor.ExtractorsFactory
@@ -21,7 +28,9 @@ import androidx.media3.extractor.mkv.MatroskaExtractor
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.extractor.text.SubtitleTranscodingExtractorOutput
+import io.github.anilbeesetti.nextlib.media3ext.renderer.EmbeddedCueArchive
 import java.io.EOFException
+import java.io.IOException
 
 /** Media3 extractors with WebM WebVTT support and Matroska font attachments for [FfmpegTextRenderer]. */
 @UnstableApi
@@ -48,14 +57,28 @@ class FfmpegSubtitleExtractorsFactory @JvmOverloads constructor(
     override fun createExtractors(uri: Uri, responseHeaders: Map<String, List<String>>) =
         delegate.createExtractors(uri, responseHeaders).map { extractor ->
             if (extractor !is MatroskaExtractor) extractor else {
-                val matroska = SubtitleMatroskaExtractor(parsers, matroskaFlags)
+                val subtitleParsers = parsers
+                val matroska = SubtitleMatroskaExtractor(subtitleParsers, matroskaFlags)
                 object : ForwardingExtractor(matroska) {
+                    private val cueArchive = EmbeddedCueArchive { source, trackId ->
+                        readLocalSubtitleArchive(uri, source, subtitleParsers, matroskaFlags, trackId)
+                    }
+
                     override fun read(input: ExtractorInput, seekPosition: PositionHolder) =
                         matroska.readWithIndexedFonts(input, seekPosition)
 
+                    override fun seek(position: Long, timeUs: Long) {
+                        cueArchive.onExtractorSeek()
+                        super.seek(position, timeUs)
+                    }
+
                     override fun init(output: ExtractorOutput) {
                         // Adapt container packets before Media3 parses them into cues.
-                        val target = if (transcode) SubtitleTranscodingExtractorOutput(output, parsers) else output
+                        val target = if (transcode) {
+                            SubtitleTranscodingExtractorOutput(cueArchive.wrap(output), subtitleParsers)
+                        } else {
+                            output
+                        }
                         matroska.init(object : ExtractorOutput by target {
                             override fun track(id: Int, type: Int): TrackOutput = matroska.wrap(target.track(id, type))
                         })
@@ -64,6 +87,62 @@ class FfmpegSubtitleExtractorsFactory @JvmOverloads constructor(
             }
         }.toTypedArray()
 }
+
+/** Load small seekable local containers independently, so a resume does not skip their early cues. */
+@UnstableApi
+private fun readLocalSubtitleArchive(
+    uri: Uri,
+    dataSources: DataSource.Factory,
+    parsers: SubtitleParser.Factory,
+    flags: Int,
+    trackId: Int,
+): EmbeddedCueArchive? {
+    if (uri.scheme !in setOf("asset", "file", "content")) return null
+    val archive = EmbeddedCueArchive()
+    val extractor = SubtitleMatroskaExtractor(parsers, flags)
+    val sink = object : ExtractorOutput {
+        override fun track(id: Int, type: Int): TrackOutput = DiscardingTrackOutput()
+        override fun endTracks() = Unit
+        override fun seekMap(seekMap: SeekMap) = Unit
+    }
+    val transcoder = SubtitleTranscodingExtractorOutput(archive.wrap(sink, selectedTrackId = trackId), parsers)
+    extractor.init(object : ExtractorOutput by transcoder {
+        override fun track(id: Int, type: Int): TrackOutput = extractor.wrap(transcoder.track(id, type))
+    })
+    val source = dataSources.createDataSource()
+    val seek = PositionHolder()
+    var fileSize = C.LENGTH_UNSET.toLong()
+    var readBytes = 0L
+    var seeks = 0
+    try {
+        while (seeks++ < 16) {
+            val position = seek.position
+            val length = source.open(DataSpec.Builder().setUri(uri).setPosition(position).build())
+            if (length < 0 || length > MAX_LOCAL_INDEX_BYTES - position) return null
+            if (position == 0L) fileSize = length
+            val reader = DataReader { bytes, offset, count ->
+                if (readBytes >= 2 * MAX_LOCAL_INDEX_BYTES) throw IOException("Subtitle scan exceeded its read budget")
+                source.read(bytes, offset, count).also { if (it > 0) readBytes += it }
+            }
+            val input = DefaultExtractorInput(reader, position, fileSize)
+            var result = Extractor.RESULT_CONTINUE
+            while (result == Extractor.RESULT_CONTINUE) result = extractor.readWithIndexedFonts(input, seek)
+            if (result == Extractor.RESULT_END_OF_INPUT) return archive.completeOrNull()
+            source.close()
+        }
+    } catch (_: IOException) {
+        return null
+    } catch (_: RuntimeException) {
+        // A failed optional scan must not affect playback of the primary source.
+        return null
+    } finally {
+        runCatching { source.close() }
+        extractor.release()
+    }
+    return null
+}
+
+private const val MAX_LOCAL_INDEX_BYTES = 64L * 1024 * 1024
 
 /** Reuses Media3's EBML parser; fonts never touch disk or a global cache. */
 @UnstableApi

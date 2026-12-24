@@ -14,9 +14,11 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.anilbeesetti.nextlib.media3ext.renderer.subtitleDelayMilliseconds
 import io.github.anilbeesetti.nextlib.media3ext.renderer.subtitleSpeed
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
@@ -25,6 +27,56 @@ import org.junit.Test
 /** Real extractors, media sources, renderer selection and seek/track lifecycle on an Android device. */
 @UnstableApi
 class SubtitlePlaybackTest {
+    @Test fun movingSidecarSubtitleClockBackwardRestoresEarlierCue() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.context
+        val outputs = LinkedBlockingQueue<String>()
+        lateinit var player: ExoPlayer
+        instrumentation.runOnMainSync {
+            player = ExoPlayer.Builder(context).setRenderersFactory(NextRenderersFactory(context)).build()
+            player.addListener(object : Player.Listener {
+                override fun onCues(cueGroup: CueGroup) {
+                    outputs.offer(cueGroup.cues.joinToString { it.text.toString() })
+                }
+            })
+            player.setMediaItem(MediaItem.Builder().setUri("asset:///subtitles/video.mp4")
+                .setSubtitleConfigurations(listOf(
+                    MediaItem.SubtitleConfiguration.Builder(Uri.parse("asset:///subtitles/basic.srt"))
+                        .setMimeType(MimeTypes.APPLICATION_SUBRIP)
+                        .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                        .build(),
+                )).build())
+            player.prepare()
+            player.play()
+        }
+        fun awaitCue(text: String, timeoutMs: Long) {
+            val deadline = SystemClock.elapsedRealtime() + timeoutMs
+            val observed = mutableListOf<String>()
+            while (SystemClock.elapsedRealtime() < deadline) {
+                val cue = outputs.poll(50, TimeUnit.MILLISECONDS) ?: continue
+                observed.add(cue)
+                if (cue.startsWith(text)) return
+            }
+            var position = 0L
+            instrumentation.runOnMainSync { position = player.currentPosition }
+            throw AssertionError("Expected cue '$text' at video position ${position}ms, received $observed")
+        }
+        try {
+            awaitCue("SRT bold", 12_000)
+            instrumentation.runOnMainSync { player.subtitleSpeed = 1.5f }
+            awaitCue("SRT second cue", 8_000)
+            instrumentation.runOnMainSync { player.subtitleSpeed = 1f }
+            // At 1.5x the second cue arrives at video time 5.33s. At 1x the first lasts until 7s.
+            awaitCue("SRT bold", 1_000)
+            awaitCue("SRT second cue", 8_000)
+            instrumentation.runOnMainSync { player.subtitleDelayMilliseconds = 3_000 }
+            awaitCue("SRT bold", 1_000)
+            awaitCue("SRT second cue", 7_000)
+        } finally {
+            instrumentation.runOnMainSync { player.release() }
+        }
+    }
+
     @Test fun missingVobSubInitializationDoesNotPreventPlaybackInMedia3Mode() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.context
@@ -86,6 +138,36 @@ class SubtitlePlaybackTest {
             }
             throw AssertionError("$description timed out waiting for cues")
         }
+        fun awaitSelectedTextMime(description: String): String? {
+            val deadline = SystemClock.elapsedRealtime() + 5_000
+            do {
+                error.get()?.let { throw AssertionError(description, it) }
+                var selectedMime: String? = null
+                instrumentation.runOnMainSync {
+                    selectedMime = player.currentTracks.groups
+                        .firstOrNull { it.type == C.TRACK_TYPE_TEXT && it.isSelected }
+                        ?.getTrackFormat(0)?.sampleMimeType
+                }
+                if (selectedMime != null) return selectedMime
+                SystemClock.sleep(25)
+            } while (SystemClock.elapsedRealtime() < deadline)
+            throw AssertionError("$description did not select a subtitle track")
+        }
+        fun awaitCurrentCue(description: String, textExpected: Boolean) {
+            val deadline = SystemClock.elapsedRealtime() + 12_000
+            do {
+                error.get()?.let { throw AssertionError(description, it) }
+                var matched = false
+                instrumentation.runOnMainSync {
+                    matched = player.currentCues.cues.any {
+                        if (textExpected) !it.text.isNullOrBlank() else it.bitmap != null
+                    }
+                }
+                if (matched) return
+                SystemClock.sleep(25)
+            } while (SystemClock.elapsedRealtime() < deadline)
+            throw AssertionError("$description did not render the expected subtitle type")
+        }
         val cases = listOf(
             "styled.ass.mkv" to null,
             "video.mp4" to "styled.ass",
@@ -116,16 +198,12 @@ class SubtitlePlaybackTest {
                         player.prepare()
                         player.play()
                     }
-                    val cue = awaitCues(description, empty = false).first()
-                    if (isAss && mode == SubtitleRenderingMode.MEDIA3) {
-                        assertTrue("$description rendered no ASS text", !cue.text.isNullOrBlank())
-                    } else {
-                        assertNotNull("$description rendered no bitmap", cue.bitmap)
+                    if (mode == SubtitleRenderingMode.MEDIA3) {
+                        assertEquals(description, MimeTypes.APPLICATION_MEDIA3_CUES, awaitSelectedTextMime(description))
                     }
+                    awaitCurrentCue(description, textExpected = isAss && mode == SubtitleRenderingMode.MEDIA3)
                     if (mode == SubtitleRenderingMode.MEDIA3) {
                         instrumentation.runOnMainSync {
-                            val text = player.currentTracks.groups.single { it.type == C.TRACK_TYPE_TEXT && it.isSelected }
-                            assertEquals(description, MimeTypes.APPLICATION_MEDIA3_CUES, text.getTrackFormat(0).sampleMimeType)
                             outputs.clear()
                             player.pause()
                             player.seekTo(22_000)
@@ -141,6 +219,46 @@ class SubtitlePlaybackTest {
             }
         } finally {
             instrumentation.runOnMainSync { player.release() }
+        }
+    }
+
+    @Test fun nativeAssSidecarTransformIsCalledByBothFactories() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.context
+        val dataSources = DefaultDataSource.Factory(context)
+        val parsers = DefaultSubtitleParserFactory()
+        val item = MediaItem.Builder().setUri("asset:///subtitles/video.mp4")
+            .setSubtitleConfigurations(listOf(
+                MediaItem.SubtitleConfiguration.Builder(Uri.parse("asset:///subtitles/styled.ass"))
+                    .setMimeType(MimeTypes.TEXT_SSA).setSelectionFlags(C.SELECTION_FLAG_DEFAULT).build(),
+            )).build()
+        for (useFfmpegExtraction in listOf(false, true)) {
+            val transformed = CountDownLatch(1)
+            val transform: (ByteArray) -> ByteArray = { bytes ->
+                transformed.countDown()
+                bytes
+            }
+            lateinit var player: ExoPlayer
+            instrumentation.runOnMainSync {
+                val source = if (useFfmpegExtraction) {
+                    FfmpegMediaSourceFactory(dataSources)
+                        .createMediaSource(item, SubtitleRenderingMode.FFMPEG, parsers, transform)
+                } else {
+                    DefaultMediaSourceFactory(context)
+                        .setDataSourceFactory(dataSources)
+                        .withFfmpegSubtitles(dataSources, parsers, transform)
+                        .createMediaSource(item)
+                }
+                player = ExoPlayer.Builder(context).setRenderersFactory(NextRenderersFactory(context)).build()
+                player.setMediaSource(source)
+                player.prepare()
+            }
+            try {
+                assertTrue("Native ASS transform was not called (FFmpeg: $useFfmpegExtraction)",
+                    transformed.await(12, TimeUnit.SECONDS))
+            } finally {
+                instrumentation.runOnMainSync { player.release() }
+            }
         }
     }
 

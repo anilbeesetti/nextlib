@@ -13,6 +13,8 @@
 namespace {
 constexpr int MAX_SAMPLE_BYTES = 16 * 1024 * 1024;
 constexpr int MAX_DIMENSION = 4096;
+constexpr size_t MAX_BITMAP_HISTORY_BYTES = 32 * 1024 * 1024;
+constexpr size_t MAX_BITMAP_HISTORY_EVENTS = 512;
 
 struct BitmapSubtitle {
     AVSubtitle subtitle{};
@@ -20,6 +22,7 @@ struct BitmapSubtitle {
     int64_t end = 0;
     int width = 0;
     int height = 0;
+    size_t bytes = 0;
     ~BitmapSubtitle() { avsubtitle_free(&subtitle); }
 };
 
@@ -33,8 +36,10 @@ struct TextContext {
     int width = 0;
     int height = 0;
     int64_t end = 0;
-    std::unique_ptr<BitmapSubtitle> current;
-    std::deque<std::unique_ptr<BitmapSubtitle>> pending;
+    const BitmapSubtitle *current = nullptr;
+    std::deque<std::unique_ptr<BitmapSubtitle>> bitmaps;
+    size_t bitmapBytes = 0;
+    bool evictedBitmapEvents = false;
 
     ~TextContext() {
         avcodec_free_context(&codec);
@@ -132,10 +137,19 @@ bool decodeBitmap(TextContext &context, const uint8_t *data, int length, int64_t
     subtitle->start = time + sub.start_display_time;
     subtitle->end = sub.end_display_time == UINT32_MAX ? INT64_MAX : time + sub.end_display_time;
     context.end = std::max(context.end, subtitle->end == INT64_MAX ? subtitle->start : subtitle->end);
+    for (unsigned int i = 0; i < sub.num_rects; ++i) {
+        const auto &rect = *sub.rects[i];
+        if (rect.data[0] && rect.linesize[0] > 0 && rect.h > 0) {
+            subtitle->bytes += size_t(rect.linesize[0]) * rect.h;
+        }
+        if (rect.data[1] && rect.nb_colors > 0) subtitle->bytes += size_t(rect.nb_colors) * sizeof(uint32_t);
+    }
     // Buffered seeks can re-deliver earlier packets after an already decoded future packet.
-    auto position = std::upper_bound(context.pending.begin(), context.pending.end(), subtitle->start,
+    auto position = std::upper_bound(context.bitmaps.begin(), context.bitmaps.end(), subtitle->start,
             [](int64_t start, const std::unique_ptr<BitmapSubtitle> &item) { return start < item->start; });
-    context.pending.insert(position, std::move(subtitle));
+    const size_t bytes = subtitle->bytes;
+    context.bitmaps.insert(position, std::move(subtitle));
+    context.bitmapBytes += bytes;
     return true;
 }
 } // namespace
@@ -252,22 +266,24 @@ JNI_METHOD(nativeRender)(JNIEnv *env, jobject, jlong handle, jlong time, jint wi
         images = ass_render_frame(context->renderer, context->track, time, &assChanged);
         changed |= assChanged != 0;
     } else {
-        if (context->current && context->current->start > time) {
-            // shortcut: older replaced packets need a source seek; retain history if arbitrary timing rewind is required.
-            // Timing controls can move subtitle time behind the currently displayed packet.
-            auto position = std::upper_bound(context->pending.begin(), context->pending.end(), context->current->start,
-                    [](int64_t start, const std::unique_ptr<BitmapSubtitle> &item) { return start < item->start; });
-            context->pending.insert(position, std::move(context->current));
-            changed = true;
-        }
-        while (!context->pending.empty() && context->pending.front()->start <= time) {
-            context->current = std::move(context->pending.front());
-            context->pending.pop_front();
-            changed = true;
-        }
-        if (context->current && context->current->end <= time) {
-            context->current.reset();
-            changed = true;
+        // Resolve the current bitmap from subtitle time, including after a timing change.
+        // A clear packet replaces the previous image just like a new display packet does.
+        auto next = std::upper_bound(context->bitmaps.begin(), context->bitmaps.end(), time,
+                [](int64_t position, const std::unique_ptr<BitmapSubtitle> &item) { return position < item->start; });
+        const BitmapSubtitle *latest = next == context->bitmaps.begin() ? nullptr : (next - 1)->get();
+        const BitmapSubtitle *visible = latest && latest->end > time ? latest : nullptr;
+        changed |= context->current != visible;
+        context->current = visible;
+        if (latest) {
+            // Bound the retained history without evicting the current event or unread lookahead.
+            size_t earlier = (next - context->bitmaps.begin()) - 1;
+            while (earlier > 0 && (earlier > MAX_BITMAP_HISTORY_EVENTS ||
+                                  context->bitmapBytes > MAX_BITMAP_HISTORY_BYTES)) {
+                context->bitmapBytes -= context->bitmaps.front()->bytes;
+                context->bitmaps.pop_front();
+                context->evictedBitmapEvents = true;
+                --earlier;
+            }
         }
         if (context->current) {
             width = context->current->width;
@@ -287,7 +303,7 @@ JNI_METHOD(nativeRender)(JNIEnv *env, jobject, jlong handle, jlong time, jint wi
     };
     for (auto *im = images; im; im = im->next) bounds(im->dst_x, im->dst_y, im->w, im->h);
     if (!context->renderer && context->current) {
-        auto &sub = context->current->subtitle;
+        const auto &sub = context->current->subtitle;
         for (unsigned i = 0; i < sub.num_rects; ++i) {
             auto *r = sub.rects[i];
             if (r->type == SUBTITLE_BITMAP && r->data[0] && r->data[1]) bounds(r->x, r->y, r->w, r->h);
@@ -325,7 +341,7 @@ JNI_METHOD(nativeRender)(JNIEnv *env, jobject, jlong handle, jlong time, jint wi
         }
     }
     if (!context->renderer && context->current) {
-        auto &sub = context->current->subtitle;
+        const auto &sub = context->current->subtitle;
         for (unsigned i = 0; i < sub.num_rects; ++i) {
             auto *r = sub.rects[i];
             if (r->type != SUBTITLE_BITMAP || !r->data[0] || !r->data[1] || r->x < left || r->y < top ||
@@ -352,6 +368,13 @@ extern "C" JNIEXPORT jlong JNICALL
 JNI_METHOD(nativeEndTimeMs)(JNIEnv *, jobject, jlong handle) {
     auto *context = reinterpret_cast<TextContext *>(handle);
     return context ? context->end : 0;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+JNI_METHOD(nativeNeedsEarlierBitmap)(JNIEnv *, jobject, jlong handle, jlong timeMs) {
+    auto *context = reinterpret_cast<TextContext *>(handle);
+    return context && context->evictedBitmapEvents && !context->bitmaps.empty()
+        && timeMs < context->bitmaps.front()->start;
 }
 
 extern "C" JNIEXPORT void JNICALL

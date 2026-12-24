@@ -29,12 +29,11 @@ import androidx.media3.exoplayer.ExoPlayer
  *
  * The adjusted position is calculated as:
  * ```
- * adjustedPosition = (originalPosition × speedMultiplier) - offset
+ * adjustedPosition = (originalPosition - offset) × speedMultiplier
  * ```
  *
- * Speed is applied first, then offset. This order ensures:
- * 1. Speed correction accumulates over time (for drift issues)
- * 2. Offset applies a constant shift (for fixed timing issues)
+ * Subtract the offset in video time before scaling to subtitle time. This keeps
+ * a one-second delay equal to one second of video at any subtitle speed.
  *
  * @see syncOffsetMilliseconds
  * @see syncSpeedMultiplier
@@ -67,6 +66,7 @@ open class OffsetRenderer {
      *
      * @see getOffsetAdjustedPositionUs
      */
+    @Volatile
     var syncOffsetMilliseconds: Long = 0L
 
     /**
@@ -104,6 +104,7 @@ open class OffsetRenderer {
      *
      * @see getOffsetAdjustedPositionUs
      */
+    @Volatile
     var syncSpeedMultiplier: Float = 1.0f
         set(value) {
             field = value.coerceIn(0.1f, 10f)
@@ -112,18 +113,14 @@ open class OffsetRenderer {
     /**
      * Calculates the adjusted media position after applying speed and offset adjustments.
      *
-     * This method transforms the current playback position by first applying the speed
-     * multiplier, then subtracting the offset. The result determines what content should
+     * This method subtracts the offset from the current playback position and then applies
+     * the speed multiplier. The result determines what content should
      * be rendered at the given playback position.
      *
      * ## Calculation
      * ```
-     * adjustedPosition = (positionUs × syncSpeedMultiplier) - (syncOffsetMilliseconds × 1000)
+     * adjustedPosition = (positionUs - syncOffsetMilliseconds × 1000) × syncSpeedMultiplier
      * ```
-     *
-     * The calculation is performed in this order:
-     * 1. **Speed adjustment**: Scales the position to correct for drift
-     * 2. **Offset adjustment**: Shifts the position by a fixed amount
      *
      * ## Examples
      *
@@ -133,8 +130,7 @@ open class OffsetRenderer {
      * syncSpeedMultiplier = 1.0f      // Normal speed
      *
      * getOffsetAdjustedPositionUs(5_000_000L)
-     * // = (5,000,000 × 1.0) - (2000 × 1000)
-     * // = 5,000,000 - 2,000,000
+     * // = (5,000,000 - 2,000,000) × 1.0
      * // = 3,000,000 (3 seconds)
      * // → Content at 3s will be shown at 5s
      * ```
@@ -145,7 +141,7 @@ open class OffsetRenderer {
      * syncSpeedMultiplier = 1.1f      // 10% faster
      *
      * getOffsetAdjustedPositionUs(10_000_000L)
-     * // = (10,000,000 × 1.1) - 0
+     * // = (10,000,000 - 0) × 1.1
      * // = 11,000,000 (11 seconds)
      * // → Content at 11s will be shown at 10s
      * ```
@@ -156,10 +152,8 @@ open class OffsetRenderer {
      * syncSpeedMultiplier = 1.05f     // 5% faster
      *
      * getOffsetAdjustedPositionUs(20_000_000L)
-     * // = (20,000,000 × 1.05) - (1000 × 1000)
-     * // = 21,000,000 - 1,000,000
-     * // = 20,000,000 (20 seconds)
-     * // → Content at 20s will be shown at 20s (adjustments cancel out at this point)
+     * // = (20,000,000 - 1,000,000) × 1.05
+     * // ≈ 19,950,000 (19.95 seconds)
      * ```
      *
      * @param positionUs The current playback position in microseconds.
@@ -170,8 +164,8 @@ open class OffsetRenderer {
      * @see syncSpeedMultiplier
      */
     fun getOffsetAdjustedPositionUs(positionUs: Long): Long {
-        val speedAdjustedPositionUs = (positionUs * syncSpeedMultiplier.toDouble()).toLong()
-        return speedAdjustedPositionUs - (syncOffsetMilliseconds * 1000)
+        val delayedPositionUs = positionUs - syncOffsetMilliseconds * 1000.0
+        return (delayedPositionUs * syncSpeedMultiplier).toLong()
     }
 }
 

@@ -143,6 +143,9 @@ player.subtitleDelayMilliseconds = 500L
 player.subtitleSpeed = 1.002f
 ```
 
+Delay is measured in video time. The renderer looks up subtitles at
+`(video position - subtitle delay) × subtitle speed`.
+
 Matroska font attachments are loaded through `FfmpegSubtitleExtractorsFactory`.
 Embedded ASS `[Fonts]` sections are supported, with Android system fonts as fallback.
 Custom renderer integrations can supply a fonts directory to `FfmpegTextRenderer`.
@@ -156,8 +159,11 @@ canvas dimensions to 4096. VobSub without codec-private dimensions assumes a 720
 PAL canvas; provide explicit dimensions for other layouts. Sparse bitmap packets discarded from the playback buffer
 cannot be recovered by the renderer alone; selecting a DVB track after playback has
 advanced may require waiting for the next cue or reopening with the track selected.
-Moving subtitle time backwards with delay/speed controls cannot restore bitmap packets
-already replaced by later cues; seek to reload them from the source.
+Delay and speed changes can reuse recently decoded cues and extracted subtitle packets.
+For local Matroska files up to 64 MiB, changing timing can also load an independent
+timeline for the selected subtitle track so resume does not lose access to earlier cues. For larger files and
+other sources, recovery depends on which packets playback has read. A physical seek can
+invalidate earlier PGS packets when it skips a clear or palette update.
 
 To run the subtitle regressions on an already booted disposable emulator (requires
 host FFmpeg and Python 3):

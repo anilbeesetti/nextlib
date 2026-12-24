@@ -3,7 +3,10 @@ package io.github.anilbeesetti.nextlib.media3ext.renderer
 import android.os.Looper
 import androidx.media3.common.C
 import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.RendererConfiguration
@@ -21,29 +24,124 @@ class NextTextRenderer(
     val delegate: TextRenderer = TextRenderer(output, outputLooper, decoderFactory)
 ): Renderer by delegate, OffsetRenderer() {
 
-    override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
-        val finalPositionUs = getOffsetAdjustedPositionUs(positionUs - streamOffsetUs) + streamOffsetUs
-        delegate.render(finalPositionUs, elapsedRealtimeUs)
-    }
+    internal var embeddedDataSources: DataSource.Factory? = null
 
     private var streamOffsetUs = 0L
+    private var lastPositionUs = C.TIME_UNSET
+    private var cueStream: ReplayableCueStream? = null
+    private var timeline = Timeline.EMPTY
+    private val period = Timeline.Period()
+    private var periodId: MediaSource.MediaPeriodId? = null
+    private var periodDurationUs = C.TIME_UNSET
+    private var renderedDelayMs = 0L
+    private var renderedSubtitleSpeed = 1f
+
+    override fun setTimeline(timeline: Timeline) {
+        this.timeline = timeline
+        updatePeriodDuration()
+        delegate.setTimeline(timeline)
+    }
+
+    private fun updatePeriodDuration() {
+        val index = periodId?.let { timeline.getIndexOfPeriod(it.periodUid) } ?: C.INDEX_UNSET
+        periodDurationUs = if (index == C.INDEX_UNSET) C.TIME_UNSET else timeline.getPeriod(index, period).durationUs
+    }
+
+    override fun getDurationToProgressUs(positionUs: Long, elapsedRealtimeUs: Long): Long {
+        if (hasPendingTimingChange()) return 0
+        val subtitlePositionUs = getOffsetAdjustedPositionUs(positionUs - streamOffsetUs) + streamOffsetUs
+        val durationUs = delegate.getDurationToProgressUs(subtitlePositionUs, elapsedRealtimeUs)
+        return (durationUs / renderedSubtitleSpeed.toDouble()).toLong()
+    }
+
+    private fun hasPendingTimingChange(): Boolean =
+        renderedDelayMs != syncOffsetMilliseconds || renderedSubtitleSpeed != syncSpeedMultiplier
+
+    override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
+        val timingChanged = hasPendingTimingChange()
+        renderedDelayMs = syncOffsetMilliseconds
+        renderedSubtitleSpeed = syncSpeedMultiplier
+        val mediaPositionUs = positionUs - streamOffsetUs
+        val stream = cueStream
+        val archiveLoaded = stream?.updateArchive(embeddedDataSources,
+            syncOffsetMilliseconds != 0L || syncSpeedMultiplier != 1f) == true
+        if (stream != null && periodDurationUs != C.TIME_UNSET &&
+            mediaPositionUs >= periodDurationUs
+        ) {
+            // Let Media3 see EOS at the video end even when the adjusted subtitle clock lags.
+            if (stream.endAtVideoBoundary()) {
+                val streamWasFinal = delegate.isCurrentStreamFinal
+                delegate.resetPosition(positionUs, true)
+                if (streamWasFinal) delegate.setCurrentStreamFinal()
+            }
+            if (delegate.isCurrentStreamFinal) delegate.setFinalStreamEndPositionUs(positionUs)
+            delegate.render(positionUs, elapsedRealtimeUs)
+            return
+        }
+        val adjustedPositionUs = getOffsetAdjustedPositionUs(mediaPositionUs)
+        val movedBackward = lastPositionUs != C.TIME_UNSET && adjustedPositionUs < lastPositionUs
+        if (stream != null && (movedBackward || timingChanged || archiveLoaded)) {
+            stream.seekTo(adjustedPositionUs)
+            val streamWasFinal = delegate.isCurrentStreamFinal
+            // This reset moves only the subtitle clock, so keep the real sample cursor.
+            delegate.resetPosition(adjustedPositionUs + streamOffsetUs, true)
+            if (streamWasFinal) delegate.setCurrentStreamFinal()
+        }
+        lastPositionUs = adjustedPositionUs
+        stream?.setRenderPosition(adjustedPositionUs)
+        delegate.render(adjustedPositionUs + streamOffsetUs, elapsedRealtimeUs)
+    }
+
+    // ExoPlayer compares the renderer's stream with the period's original stream.
+    override fun getStream(): SampleStream? = cueStream?.source ?: delegate.stream
 
     override fun enable(configuration: RendererConfiguration, formats: Array<Format>, stream: SampleStream,
         positionUs: Long, joining: Boolean, mayRenderStartOfStream: Boolean, startPositionUs: Long,
         offsetUs: Long, mediaPeriodId: MediaSource.MediaPeriodId) {
         streamOffsetUs = offsetUs
-        delegate.enable(configuration, formats, stream, positionUs, joining, mayRenderStartOfStream,
+        periodId = mediaPeriodId
+        updatePeriodDuration()
+        lastPositionUs = C.TIME_UNSET
+        val rendererStream = wrapCueStream(stream, formats)
+        delegate.enable(configuration, formats, rendererStream, positionUs, joining, mayRenderStartOfStream,
             startPositionUs, offsetUs, mediaPeriodId)
     }
 
     override fun replaceStream(formats: Array<Format>, stream: SampleStream,
         startPositionUs: Long, offsetUs: Long, mediaPeriodId: MediaSource.MediaPeriodId) {
         streamOffsetUs = offsetUs
-        delegate.replaceStream(formats, stream, startPositionUs, offsetUs, mediaPeriodId)
+        periodId = mediaPeriodId
+        updatePeriodDuration()
+        lastPositionUs = C.TIME_UNSET
+        delegate.replaceStream(formats, wrapCueStream(stream, formats), startPositionUs, offsetUs, mediaPeriodId)
+    }
+
+    private fun wrapCueStream(stream: SampleStream, formats: Array<Format>): SampleStream {
+        cueStream = if (formats.firstOrNull()?.sampleMimeType == MimeTypes.APPLICATION_MEDIA3_CUES) {
+            ReplayableCueStream(stream, formats.first())
+        } else {
+            null
+        }
+        return cueStream ?: stream
+    }
+
+    override fun resetPosition(positionUs: Long, sampleStreamIsResetToKeyFrame: Boolean) {
+        cueStream?.clear()
+        lastPositionUs = C.TIME_UNSET
+        delegate.resetPosition(positionUs, sampleStreamIsResetToKeyFrame)
+    }
+
+    override fun disable() {
+        delegate.disable()
+        periodId = null
+        periodDurationUs = C.TIME_UNSET
+        cueStream = null
+        lastPositionUs = C.TIME_UNSET
     }
 
     override fun release() {
         delegate.release()
+        cueStream = null
     }
 }
 
@@ -100,10 +198,10 @@ var ExoPlayer.subtitleDelayMilliseconds: Long
         return textRenderer.syncOffsetMilliseconds
     }
     set(value) {
-        for (i in 0 until rendererCount) {
-            if (getRendererType(i) == C.TRACK_TYPE_TEXT) {
-                (getRenderer(i) as? OffsetRenderer)?.syncOffsetMilliseconds = value
-            }
+        updateSubtitleTiming {
+            val changed = syncOffsetMilliseconds != value
+            syncOffsetMilliseconds = value
+            changed
         }
     }
 
@@ -178,7 +276,7 @@ var ExoPlayer.subtitleDelayMilliseconds: Long
  * - Setting a value has no effect if no text renderer is available
  * - Changes take effect immediately on the next render cycle
  * - This adjustment is independent of [subtitleDelayMilliseconds]
- * - Speed adjustment is applied **before** delay offset in the calculation
+ * - Delay shifts the video position before the speed multiplier maps it to subtitle time
  *
  * ## Combining with Delay
  *
@@ -200,9 +298,23 @@ var ExoPlayer.subtitleSpeed: Float
         return textRenderer.syncSpeedMultiplier
     }
     set(value) {
-        for (i in 0 until rendererCount) {
-            if (getRendererType(i) == C.TRACK_TYPE_TEXT) {
-                (getRenderer(i) as? OffsetRenderer)?.syncSpeedMultiplier = value
-            }
+        updateSubtitleTiming {
+            val previous = syncSpeedMultiplier
+            syncSpeedMultiplier = value
+            previous != syncSpeedMultiplier
         }
     }
+
+@UnstableApi
+private inline fun ExoPlayer.updateSubtitleTiming(update: OffsetRenderer.() -> Boolean) {
+    var changed = false
+    for (index in 0 until rendererCount) {
+        if (getRendererType(index) != C.TRACK_TYPE_TEXT) continue
+        val renderer = getRenderer(index) as? OffsetRenderer ?: continue
+        changed = renderer.update() || changed
+    }
+    if (changed) {
+        // Delivering a message on the playback looper schedules an immediate render pass.
+        createMessage { _, _ -> }.send()
+    }
+}

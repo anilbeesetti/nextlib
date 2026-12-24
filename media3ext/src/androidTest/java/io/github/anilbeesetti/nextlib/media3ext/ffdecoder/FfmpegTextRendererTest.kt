@@ -212,6 +212,23 @@ class FfmpegTextRendererTest {
         }
     }
 
+    @Test fun pgsRewindRestoresEarlierBitmapAcrossAnExplicitClear() {
+        val format = Format.Builder().setSampleMimeType(MimeTypes.APPLICATION_PGS).build()
+        FfmpegSubtitleDecoder(context, format, null).use { decoder ->
+            val display = asset("pgs-display.bin")
+            decode(decoder, display, 1_000_000)
+            decode(decoder, asset("pgs-clear.bin"), 7_000_000)
+            decode(decoder, display, 8_000_000)
+            assertTrue(decoder.render(2_000_000, 1280, 720)!!.isNotEmpty())
+            assertTrue(decoder.render(7_500_000, 1280, 720)!!.isEmpty())
+            assertTrue(decoder.render(9_000_000, 1280, 720)!!.isNotEmpty())
+            assertTrue("Moving the subtitle clock backward must restore the earlier bitmap",
+                decoder.render(6_000_000, 1280, 720)!!.isNotEmpty())
+            assertTrue(decoder.render(7_500_000, 1280, 720)!!.isEmpty())
+            assertTrue(decoder.render(9_000_000, 1280, 720)!!.isNotEmpty())
+        }
+    }
+
     @Test fun vobsubWithoutCodecPrivateSizeUsesPalCanvas() {
         val format = Format.Builder().setSampleMimeType(MimeTypes.APPLICATION_VOBSUB).build()
         FfmpegSubtitleDecoder(context, format, null).use { decoder ->
@@ -496,6 +513,46 @@ class FfmpegTextRendererTest {
         }
     }
 
+    @Test fun pgsDelayRestoresPacketsAfterDecodedBitmapHistoryEviction() {
+        val packets = listOf(0L to asset("pgs-display.bin")) +
+            List(520) { (it + 1) * 100_000L to asset("pgs-clear.bin") }
+        var format = Format.Builder().setSampleMimeType(MimeTypes.APPLICATION_PGS).build()
+        val archive = io.github.anilbeesetti.nextlib.media3ext.renderer.EmbeddedCueArchive()
+        val output = archive.wrap(object : androidx.media3.extractor.ExtractorOutput {
+            override fun track(id: Int, type: Int) = object : androidx.media3.extractor.ForwardingTrackOutput(
+                androidx.media3.extractor.DiscardingTrackOutput(),
+            ) {
+                override fun format(value: Format) { format = value }
+            }
+            override fun endTracks() = Unit
+            override fun seekMap(seekMap: androidx.media3.extractor.SeekMap) = Unit
+        })
+        val track = output.track(0, C.TRACK_TYPE_TEXT)
+        track.format(format)
+        for ((time, bytes) in packets) {
+            track.sampleData(androidx.media3.common.util.ParsableByteArray(bytes), bytes.size)
+            track.sampleMetadata(time, C.BUFFER_FLAG_KEY_FRAME, bytes.size, 0, null)
+        }
+        var cues = emptyList<Cue>()
+        val renderer = FfmpegTextRenderer(context, object : TextOutput {
+            override fun onCues(cueGroup: CueGroup) { cues = cueGroup.cues }
+        }, null)
+        renderer.init(0, PlayerId.UNSET, Clock.DEFAULT)
+        renderer.enable(RendererConfiguration.DEFAULT, arrayOf(format),
+            OneSampleStream(format, packets.first().second, packets), 0, false, true,
+            0, 0, MediaSource.MediaPeriodId(Any()))
+        renderer.start()
+        try {
+            renderUntil(renderer, 0) { cues.isNotEmpty() }
+            repeat(10) { renderer.render(52_000_000, 0) }
+            assertTrue(cues.isEmpty())
+            renderer.syncOffsetMilliseconds = 52_000
+            renderUntil(renderer, 52_000_000) { cues.isNotEmpty() }
+        } finally {
+            renderer.stop(); renderer.disable(); renderer.release()
+        }
+    }
+
     @Test fun bitmapDelayAndSpeedChangesHideFutureCueAndRedisplayAtAdjustedTime() {
         var cues = emptyList<Cue>()
         val renderer = FfmpegTextRenderer(context, object : TextOutput {
@@ -517,8 +574,8 @@ class FfmpegTextRendererTest {
             renderer.syncSpeedMultiplier = 0.5f
             renderer.render(13_000_000, 0)
             assertTrue("Reducing speed must also hide the future bitmap", cues.isEmpty())
-            renderUntil(renderer, 26_000_000) { cues.isNotEmpty() }
-            renderer.render(30_000_000, 0)
+            renderUntil(renderer, 23_000_000) { cues.isNotEmpty() }
+            renderer.render(27_000_000, 0)
             assertTrue("The queued clear must still apply", cues.isEmpty())
         } finally {
             renderer.stop(); renderer.disable(); renderer.reset(); renderer.release()
@@ -677,11 +734,18 @@ class FfmpegTextRendererTest {
         override fun maybeThrowError() = Unit
         override fun skipData(positionUs: Long) = 0
         override fun readData(holder: FormatHolder, buffer: DecoderInputBuffer, readFlags: Int): Int {
-            if (state++ == 0) { holder.format = format; return C.RESULT_FORMAT_READ }
-            val sample = samples.getOrNull(state - 2)
+            if (state == 0 || readFlags and SampleStream.FLAG_REQUIRE_FORMAT != 0) {
+                state = maxOf(1, state)
+                holder.format = format
+                return C.RESULT_FORMAT_READ
+            }
+            val sample = samples.getOrNull(state - 1)
+            if (readFlags and SampleStream.FLAG_PEEK == 0) state++
             if (sample != null) {
-                buffer.ensureSpaceForWrite(sample.second.size)
-                buffer.data!!.put(sample.second)
+                if (readFlags and SampleStream.FLAG_OMIT_SAMPLE_DATA == 0) {
+                    buffer.ensureSpaceForWrite(sample.second.size)
+                    buffer.data!!.put(sample.second)
+                }
                 buffer.timeUs = sample.first
                 buffer.setFlags(C.BUFFER_FLAG_KEY_FRAME)
             } else buffer.setFlags(C.BUFFER_FLAG_END_OF_STREAM)
