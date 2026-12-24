@@ -310,27 +310,33 @@ int seekMpegTsVideo(Demuxer *d, int streamIndex, int64_t timeUs) {
 
     // The TS demuxer's timestamp index can point into a GOP. Locate a real keyframe
     // before the target so Media3 can decode the intervening frames as preroll.
-    constexpr int64_t lookbackSeconds[] = {2, 6, 14};
-    constexpr int maxScanPackets = 4096;
-    constexpr int64_t maxScanBytes = 64 * 1024 * 1024;
-    for (auto seconds : lookbackSeconds) {
-        int64_t probeUs = std::max<int64_t>(0, timeUs - seconds * AV_TIME_BASE);
+    constexpr int64_t maxLookbackSeconds = 256;
+    constexpr int maxScanPackets = 16384;
+    constexpr int64_t maxScanBytes = 128 * 1024 * 1024;
+    int scannedPackets = 0;
+    int64_t scannedBytes = 0;
+    for (int64_t seconds = 2; seconds <= maxLookbackSeconds &&
+         scannedPackets < maxScanPackets && scannedBytes < maxScanBytes; seconds *= 2) {
+        int64_t probeUs = std::max<int64_t>(0, av_sat_sub64(timeUs, seconds * AV_TIME_BASE));
         bool fromStart = probeUs == 0;
         int64_t probeTimestamp = av_rescale_q(av_sat_add64(probeUs, d->startUs), AV_TIME_BASE_Q, timeBase);
         int result = fromStart ? av_seek_frame(d->format, streamIndex, 0, AVSEEK_FLAG_BYTE)
             : av_seek_frame(d->format, streamIndex, probeTimestamp, AVSEEK_FLAG_BACKWARD);
         if (d->env->ExceptionCheck()) return AVERROR_EXTERNAL;
-        if (result < 0) continue;
+        if (result < 0) {
+            if (fromStart) return result;
+            continue;
+        }
 
         int64_t keyPosition = -1;
-        int64_t scannedBytes = 0;
-        for (int i = 0; i < maxScanPackets && scannedBytes < maxScanBytes; i++) {
+        while (scannedPackets < maxScanPackets && scannedBytes < maxScanBytes) {
             av_packet_unref(d->packet);
             result = av_read_frame(d->format, d->packet);
             if (d->env->ExceptionCheck()) return AVERROR_EXTERNAL;
             if (result == AVERROR_EOF) break;
             if (result < 0) return result;
             const AVPacket *packet = d->packet;
+            scannedPackets++;
             scannedBytes += packet->size;
             if (packet->stream_index != streamIndex) continue;
 
@@ -348,7 +354,9 @@ int seekMpegTsVideo(Demuxer *d, int streamIndex, int64_t timeUs) {
         }
     }
 
-    return av_seek_frame(d->format, streamIndex, timestamp, AVSEEK_FLAG_BACKWARD);
+    // A timestamp seek can land on an interframe. Preroll from the beginning if
+    // no keyframe was found within the scan budget.
+    return av_seek_frame(d->format, streamIndex, 0, AVSEEK_FLAG_BYTE);
 }
 }
 

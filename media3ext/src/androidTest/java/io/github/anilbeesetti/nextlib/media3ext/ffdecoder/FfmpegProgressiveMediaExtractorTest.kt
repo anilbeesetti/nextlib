@@ -133,24 +133,36 @@ class FfmpegProgressiveMediaExtractorTest {
     }
 
     @Test
-    fun seeksToThePrecedingKeyframeInMpegTs() {
+    fun seeksToThePrecedingKeyframeInMpegTs() = assertMpegTsSeek(
+        "seek-long-gop.ts",
+        5_300_000L to 4_000_000L,
+        8_850_000L to 8_000_000L,
+        1_700_000L to 0L,
+    )
+
+    @Test
+    fun seeksToPrecedingKeyframesMoreThanFourteenSecondsBack() = assertMpegTsSeek(
+        "seek-20-second-gop.ts",
+        19_000_000L to 0L,
+        39_000_000L to 20_000_000L,
+        19_000_000L to 0L,
+        0L to 0L,
+    )
+
+    private fun assertMpegTsSeek(fixture: String, vararg seeks: Pair<Long, Long>) {
         val samples = mutableListOf<Pair<Long, Int>>()
         val track = object : TrackOutput by DiscardingTrackOutput() {
             override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) {
                 samples += timeUs to flags
             }
         }
-        readFixture("seek-long-gop.ts", C.TRACK_TYPE_VIDEO, track) { extractor ->
+        readFixture(fixture, C.TRACK_TYPE_VIDEO, track) { extractor ->
             val position = PositionHolder()
-            for ((targetUs, keyframeUs) in listOf(
-                5_300_000L to 4_000_000L,
-                8_850_000L to 8_000_000L,
-                1_700_000L to 0L,
-            )) {
+            for ((targetUs, keyframeUs) in seeks) {
                 samples.clear()
                 extractor.seek(0, targetUs)
                 assertEquals(Extractor.RESULT_CONTINUE, extractor.read(position))
-                assertEquals(listOf(keyframeUs to C.BUFFER_FLAG_KEY_FRAME), samples)
+                assertEquals("Seek to ${targetUs}us in $fixture", listOf(keyframeUs to C.BUFFER_FLAG_KEY_FRAME), samples)
             }
         }
     }
