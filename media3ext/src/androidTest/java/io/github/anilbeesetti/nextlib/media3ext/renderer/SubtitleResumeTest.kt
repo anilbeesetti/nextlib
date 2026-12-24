@@ -13,9 +13,13 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegMediaSourceFactory
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegSubtitleExtractorsFactory
@@ -24,6 +28,7 @@ import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.SubtitleRenderingMode
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.withFfmpegSubtitles
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.withSeekableSubtitles
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -223,6 +228,54 @@ class SubtitleResumeTest {
         }
     }
 
+    @Test fun sidecarWrappersHonorParserConfiguredBeforeOrAfterWrapping() {
+        for (useNativeAss in listOf(false, true)) {
+            for (configureBefore in listOf(false, true)) {
+                val parserCreated = AtomicBoolean()
+                val parsers = DefaultSubtitleParserFactory()
+                val custom = object : SubtitleParser.Factory by parsers {
+                    override fun create(format: Format): SubtitleParser {
+                        parserCreated.set(true)
+                        return parsers.create(format)
+                    }
+                }
+                withPlayer(configureSidecars = { factory, sources ->
+                    if (configureBefore) factory.setSubtitleParserFactory(custom)
+                    val wrapper = if (useNativeAss) factory.withFfmpegSubtitles(sources)
+                        else factory.withSeekableSubtitles(sources)
+                    if (!configureBefore) assertSame(wrapper, wrapper.setSubtitleParserFactory(custom))
+                    wrapper
+                }) {
+                    startAt(2_000)
+                    awaitCue(FIRST, 2_000)
+                    assertTrue(parserCreated.get())
+                }
+            }
+        }
+    }
+
+    @Test fun ffmpegSidecarsHonorRetryPolicyConfiguredBeforeOrAfterWrapping() {
+        val missing = Uri.parse("asset:///subtitles/missing.srt")
+        for (configureBefore in listOf(false, true)) {
+            val retryDecisions = LinkedBlockingQueue<Uri>()
+            val policy = object : DefaultLoadErrorHandlingPolicy() {
+                override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                    retryDecisions.offer(loadErrorInfo.loadEventInfo.dataSpec.uri)
+                    return C.TIME_UNSET
+                }
+            }
+            withPlayer(subtitleUri = missing, configureSidecars = { factory, sources ->
+                if (configureBefore) factory.setLoadErrorHandlingPolicy(policy)
+                val wrapper = factory.withFfmpegSubtitles(sources)
+                if (!configureBefore) assertSame(wrapper, wrapper.setLoadErrorHandlingPolicy(policy))
+                wrapper
+            }) {
+                startAt(2_000)
+                assertEquals(missing, retryDecisions.poll(5, TimeUnit.SECONDS))
+            }
+        }
+    }
+
     private fun withPlayer(
         useFfmpegExtraction: Boolean = false,
         clipEndMs: Long? = null,
@@ -231,9 +284,13 @@ class SubtitleResumeTest {
         subtitleUri: Uri? = null,
         embeddedFile: String? = null,
         sidecarParsers: SubtitleParser.Factory? = null,
+        configureSidecars: ((DefaultMediaSourceFactory, DataSource.Factory) -> MediaSource.Factory)? = null,
         test: PlaybackFixture.() -> Unit,
     ) {
-        val fixture = PlaybackFixture(useFfmpegExtraction, clipEndMs, addMissingSidecar, useWebVtt, subtitleUri, embeddedFile, sidecarParsers)
+        val fixture = PlaybackFixture(
+            useFfmpegExtraction, clipEndMs, addMissingSidecar, useWebVtt, subtitleUri, embeddedFile, sidecarParsers,
+            configureSidecars,
+        )
         try {
             fixture.test()
         } finally {
@@ -249,6 +306,7 @@ class SubtitleResumeTest {
         subtitleUri: Uri?,
         embeddedFile: String?,
         private val sidecarParsers: SubtitleParser.Factory?,
+        configureSidecars: ((DefaultMediaSourceFactory, DataSource.Factory) -> MediaSource.Factory)?,
     ) {
         private val instrumentation = InstrumentationRegistry.getInstrumentation()
         private val context = instrumentation.context
@@ -284,7 +342,9 @@ class SubtitleResumeTest {
             instrumentation.runOnMainSync {
                 val defaultFactory = DefaultMediaSourceFactory(context, FfmpegSubtitleExtractorsFactory())
                     .setDataSourceFactory(dataSources)
-                val sourceFactory = if (sidecarParsers != null) {
+                val sourceFactory = if (configureSidecars != null) {
+                    configureSidecars(defaultFactory, dataSources)
+                } else if (sidecarParsers != null) {
                     defaultFactory.withFfmpegSubtitles(dataSources, sidecarParsers)
                 } else if (clipEndMs != null || embeddedFile?.endsWith("bitmap.sup.mkv") == true) {
                     defaultFactory.withFfmpegSubtitles(dataSources)
