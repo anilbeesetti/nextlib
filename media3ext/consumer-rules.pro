@@ -21,3 +21,8 @@
     private void onTracksEnded(long, boolean);
     private void onFont(byte[]);
 }
+# Preserve existing factory settings when Nextlib takes over sidecar creation.
+-keepclassmembers class androidx.media3.exoplayer.source.DefaultMediaSourceFactory {
+    private androidx.media3.extractor.text.SubtitleParser$Factory subtitleParserFactory;
+    private androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy loadErrorHandlingPolicy;
+}

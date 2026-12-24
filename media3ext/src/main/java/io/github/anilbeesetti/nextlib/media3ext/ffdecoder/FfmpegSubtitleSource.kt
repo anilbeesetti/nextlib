@@ -31,6 +31,7 @@ import io.github.anilbeesetti.nextlib.media3ext.renderer.SidecarCueTimeline
 import androidx.media3.extractor.text.ssa.SsaParser
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.lang.reflect.Field
 
 /**
  * Keeps native subtitle packets intact and retains Media3 parsing for all other formats.
@@ -39,7 +40,7 @@ import java.io.IOException
  */
 @UnstableApi
 fun DefaultMediaSourceFactory.withFfmpegSubtitles(dataSourceFactory: DataSource.Factory): MediaSource.Factory =
-    withFfmpegSubtitles(dataSourceFactory, DefaultSubtitleParserFactory())
+    withFfmpegSubtitles(dataSourceFactory, DefaultFactorySidecarSettings.parser(this))
 
 /** Uses [subtitleParserFactory] for formats that are decoded by Media3. */
 @UnstableApi
@@ -54,20 +55,14 @@ fun DefaultMediaSourceFactory.withFfmpegSubtitles(
     dataSourceFactory: DataSource.Factory,
     subtitleParserFactory: SubtitleParser.Factory,
     transformAssSidecar: ((ByteArray) -> ByteArray)?,
-): MediaSource.Factory {
-    setSubtitleParserFactory(object : SubtitleParser.Factory by subtitleParserFactory {
-        override fun supportsFormat(format: Format): Boolean =
-            !usesNativeSubtitles(format.sampleMimeType) && subtitleParserFactory.supportsFormat(format)
-    })
-    return SidecarMediaSourceFactory(
-        this, dataSourceFactory, useNativeAss = true, subtitleParserFactory, transformAssSidecar,
-    )
-}
+): MediaSource.Factory = SidecarMediaSourceFactory(
+    this, dataSourceFactory, useNativeAss = true, subtitleParserFactory, transformAssSidecar,
+).setSubtitleParserFactory(subtitleParserFactory)
 
 /** Uses Media3 styling and gives supported sidecars an independently seekable cue timeline. */
 @UnstableApi
 fun DefaultMediaSourceFactory.withSeekableSubtitles(dataSourceFactory: DataSource.Factory): MediaSource.Factory =
-    SidecarMediaSourceFactory(this, dataSourceFactory, useNativeAss = false)
+    SidecarMediaSourceFactory(this, dataSourceFactory, useNativeAss = false, DefaultFactorySidecarSettings.parser(this))
 
 @UnstableApi
 internal fun usesNativeSubtitles(mime: String?): Boolean = when (mime) {
@@ -81,10 +76,10 @@ private class SidecarMediaSourceFactory(
     val delegate: DefaultMediaSourceFactory,
     val dataSourceFactory: DataSource.Factory,
     val useNativeAss: Boolean,
-    private val parsers: SubtitleParser.Factory = DefaultSubtitleParserFactory(),
+    private var parsers: SubtitleParser.Factory,
     private val transformAssSidecar: ((ByteArray) -> ByteArray)? = null,
 ) : MediaSource.Factory by delegate {
-    private var loadErrorPolicy: LoadErrorHandlingPolicy? = null
+    private var loadErrorPolicy = DefaultFactorySidecarSettings.loadErrorPolicy(delegate)
 
     override fun setDrmSessionManagerProvider(provider: DrmSessionManagerProvider): MediaSource.Factory = apply {
         delegate.setDrmSessionManagerProvider(provider)
@@ -93,6 +88,18 @@ private class SidecarMediaSourceFactory(
     override fun setLoadErrorHandlingPolicy(policy: LoadErrorHandlingPolicy): MediaSource.Factory = apply {
         loadErrorPolicy = policy
         delegate.setLoadErrorHandlingPolicy(policy)
+    }
+
+    override fun setSubtitleParserFactory(subtitleParserFactory: SubtitleParser.Factory): MediaSource.Factory = apply {
+        parsers = subtitleParserFactory
+        delegate.setSubtitleParserFactory(if (useNativeAss) {
+            object : SubtitleParser.Factory by subtitleParserFactory {
+                override fun supportsFormat(format: Format): Boolean =
+                    !usesNativeSubtitles(format.sampleMimeType) && subtitleParserFactory.supportsFormat(format)
+            }
+        } else {
+            subtitleParserFactory
+        })
     }
 
     override fun createMediaSource(mediaItem: MediaItem): MediaSource {
@@ -118,6 +125,35 @@ private class SidecarMediaSourceFactory(
 
     private fun isNativeAss(subtitle: MediaItem.SubtitleConfiguration): Boolean =
         useNativeAss && subtitle.mimeType == MimeTypes.TEXT_SSA && usesNativeSubtitles(subtitle.mimeType)
+}
+
+@UnstableApi
+private object DefaultFactorySidecarSettings {
+    // Media3 has setters but no getters for these settings. Preserve configurations
+    // applied before wrapping, including in R8 builds (see consumer-rules.pro).
+    private val parserField = findField("subtitleParserFactory")
+    private val loadErrorPolicyField = findField("loadErrorHandlingPolicy")
+
+    fun parser(factory: DefaultMediaSourceFactory): SubtitleParser.Factory =
+        read(parserField, factory) as? SubtitleParser.Factory ?: DefaultSubtitleParserFactory()
+
+    fun loadErrorPolicy(factory: DefaultMediaSourceFactory): LoadErrorHandlingPolicy? =
+        read(loadErrorPolicyField, factory) as? LoadErrorHandlingPolicy
+
+    private fun findField(name: String): Field? = try {
+        DefaultMediaSourceFactory::class.java.getDeclaredField(name).apply { isAccessible = true }
+    } catch (_: ReflectiveOperationException) {
+        // On other Media3 versions callers can configure the returned wrapper directly.
+        null
+    } catch (_: SecurityException) {
+        null
+    }
+
+    private fun read(field: Field?, factory: DefaultMediaSourceFactory): Any? = try {
+        field?.get(factory)
+    } catch (_: IllegalAccessException) {
+        null
+    }
 }
 
 @UnstableApi

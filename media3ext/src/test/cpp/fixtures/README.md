@@ -89,6 +89,14 @@ ffmpeg -f lavfi -i 'testsrc2=size=96x64:rate=10:duration=9' -an \
   -f mpegts seek-long-gop.ts
 ```
 
+`seek-20-second-gop.ts` has H.264 keyframes at 0, 20, and 40 seconds.
+The extractor test seeks forward and backward to positions 19 seconds after a keyframe.
+
+```sh
+ffmpeg -f lavfi -i 'testsrc2=size=64x48:rate=5:duration=41' -an \
+  -c:v libx264 -crf 34 -g 100 -keyint_min 100 -sc_threshold 0 -f mpegts seek-20-second-gop.ts
+```
+
 `dolby-vision-profile84.mov` contains 12 synthetic full-range BT.2020 HLG
 HEVC frames and a Dolby Vision profile 8, level 6, compatibility ID 4 record.
 It tests Dolby Vision signaling and the HLG-compatible base layer. Encode the
