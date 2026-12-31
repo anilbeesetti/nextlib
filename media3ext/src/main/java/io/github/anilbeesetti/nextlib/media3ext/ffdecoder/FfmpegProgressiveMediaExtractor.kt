@@ -154,7 +154,7 @@ internal class FfmpegProgressiveMediaExtractor(
         if (fonts.isNotEmpty()) format.setMetadata(Metadata(*fonts.map { BinaryFrame(MATROSKA_FONT_ID, it) }.toTypedArray()))
         initializationData = when (mime) {
             // WMA requires the container block alignment as well as codec extra data.
-            "audio/x-ms-wmav2" -> listOf(extra, java.nio.ByteBuffer.allocate(4).putInt(blockAlign).array())
+            "audio/x-ms-wmav2", "audio/x-ms-wmapro" -> listOf(extra, java.nio.ByteBuffer.allocate(4).putInt(blockAlign).array())
             MimeTypes.AUDIO_OPUS -> {
                 if (extra.size < 19) throw IOException("Truncated Opus header")
                 OpusUtil.buildInitializationData(extra)

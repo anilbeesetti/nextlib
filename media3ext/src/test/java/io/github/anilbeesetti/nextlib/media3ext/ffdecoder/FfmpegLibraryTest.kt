@@ -17,6 +17,13 @@ class FfmpegLibraryTest {
     }
 
     @Test
+    fun windowsMediaCodecsSelectTheirExactDecoders() {
+        assertEquals("wmv3", FfmpegLibrary.getCodecName("video/x-ms-wmv3"))
+        assertEquals("vc1", FfmpegLibrary.getCodecName("video/wvc1"))
+        assertEquals("wmapro", FfmpegLibrary.getCodecName("audio/x-ms-wmapro"))
+    }
+
+    @Test
     fun av1SelectsDav1d() {
         assertEquals("libdav1d", FfmpegLibrary.getCodecName(MimeTypes.VIDEO_AV1))
     }

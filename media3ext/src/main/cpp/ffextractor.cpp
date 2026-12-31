@@ -148,6 +148,8 @@ const char *mime(AVCodecID id) {
         case AV_CODEC_ID_HEVC: return "video/hevc";
         case AV_CODEC_ID_MPEG1VIDEO: return "video/mpeg";
         case AV_CODEC_ID_WMV2: return "video/x-ms-wmv2";
+        case AV_CODEC_ID_WMV3: return "video/x-ms-wmv3";
+        case AV_CODEC_ID_VC1: return "video/wvc1";
         case AV_CODEC_ID_MPEG2VIDEO: return "video/mpeg2";
         case AV_CODEC_ID_MPEG4: return "video/mp4v-es";
         case AV_CODEC_ID_VP8: return "video/x-vnd.on2.vp8";
@@ -155,6 +157,7 @@ const char *mime(AVCodecID id) {
         case AV_CODEC_ID_AV1: return "video/av01";
         case AV_CODEC_ID_AAC: return "audio/mp4a-latm";
         case AV_CODEC_ID_WMAV2: return "audio/x-ms-wmav2";
+        case AV_CODEC_ID_WMAPRO: return "audio/x-ms-wmapro";
         case AV_CODEC_ID_PCM_DVD: return "audio/x-pcm-dvd";
         case AV_CODEC_ID_MP3: return "audio/mpeg";
         case AV_CODEC_ID_MP2: return "audio/mpeg-L2";
